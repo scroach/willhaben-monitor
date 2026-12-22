@@ -145,7 +145,7 @@ class WillhabenScraper
     {
         $client = new Client([
             'timeout' => 30,
-            'verify' => false,
+            'verify' => true,
         ]);
 
         $requestId = time();
