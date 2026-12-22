@@ -11,3 +11,8 @@
 
 .idea
 docker-compose.prod.yml
+###> phpunit/phpunit ###
+/phpunit.xml
+/.phpunit.cache/
+###< phpunit/phpunit ###
+/config/reference.php

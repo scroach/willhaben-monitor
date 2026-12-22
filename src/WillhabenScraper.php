@@ -30,6 +30,7 @@ class WillhabenScraper
     private string $imageDir;
     private int $noProxyDisabledUntil = 0;
     private string $noProxyCooldownFile;
+    private string $proxyStatsFile;
 
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
@@ -41,6 +42,7 @@ class WillhabenScraper
         $this->debugDir = $kernel->getProjectDir().'/var/debug/';
         $this->imageDir = $kernel->getProjectDir().'/public/willhaben_images/';
         $this->noProxyCooldownFile = $kernel->getProjectDir().'/var/image_no_proxy_cooldown.txt';
+        $this->proxyStatsFile = $kernel->getProjectDir().'/var/proxies_stats.txt';
     }
 
     public function scrape(): void
@@ -56,10 +58,14 @@ class WillhabenScraper
             $this->proxies = $this->fetchProxies();
         }
 
+        if (!$this->proxies) {
+            throw new \RuntimeException('No proxies available: the proxy list is still empty after refetching.');
+        }
+
         return $this->proxies[array_rand($this->proxies)];
     }
 
-    private function fetchProxies(): array
+    protected function fetchProxies(): array
     {
         $client = new Client([]);
 
@@ -85,16 +91,18 @@ class WillhabenScraper
     private function logProxy(string $proxy, bool $isGood): void
     {
         try {
-            if(!file_exists('proxies_stats.txt')) {
-                touch('proxies_stats.txt');
-                chmod('proxies_stats.txt', 0777);
+            $filesystem = new Filesystem();
+            if (!$filesystem->exists($this->proxyStatsFile)) {
+                $filesystem->mkdir(\dirname($this->proxyStatsFile));
+                touch($this->proxyStatsFile);
+                chmod($this->proxyStatsFile, 0664);
             }
-            $proxyStats = json_decode(file_get_contents('proxies_stats.txt'), true);
+            $proxyStats = json_decode(file_get_contents($this->proxyStatsFile), true);
             $proxyStats = $proxyStats ?: [];
             $proxyStats[$proxy] ??= ['good' => 0, 'bad' => 0];
             $proxyStats[$proxy][$isGood ? 'good' : 'bad']++;
 
-            file_put_contents('proxies_stats.txt', json_encode($proxyStats, JSON_PRETTY_PRINT));
+            file_put_contents($this->proxyStatsFile, json_encode($proxyStats, JSON_PRETTY_PRINT));
         } catch (\Throwable $e) {
             $this->logger->error($e->getMessage());
         }
@@ -149,14 +157,12 @@ class WillhabenScraper
 
     function doSearchRequest(string $url, int $currentPage): ListingsResult
     {
-        $client = new Client([
-            'timeout' => 30,
-            'verify' => true,
-        ]);
+        $client = $this->createSearchClient();
 
         $requestId = time();
         $requestRetry = 0;
         do {
+            $requestRetry++;
             $proxyRetry = 0;
             $randomProxy = $this->fetchRandomProxy();
             $this->logger->info("using proxy: $randomProxy");
@@ -207,8 +213,9 @@ class WillhabenScraper
                         sleep(10);
                     }
                 } catch (GuzzleException $exception) {
+                    $this->debugLog($requestId, $exception->getMessage(), 'Request failed');
+                    $this->logger->error("request failed, retrying in 10... ".$exception->getMessage());
                     $proxyRetry++;
-                    rt($exception);
                     sleep(10);
                 }
             } while ($proxyRetry < self::MAX_RETRIES_PER_PROXY);
@@ -216,6 +223,21 @@ class WillhabenScraper
             $this->blacklistProxy($randomProxy);
             $this->logger->warning("proxy: $randomProxy is no good :(");
         } while ($requestRetry < self::MAX_RETRIES);
+
+        throw new \RuntimeException(sprintf(
+            'Could not fetch search results for %s page %d after %d proxy attempts.',
+            $url,
+            $currentPage,
+            self::MAX_RETRIES,
+        ));
+    }
+
+    protected function createSearchClient(): Client
+    {
+        return new Client([
+            'timeout' => 30,
+            'verify' => true,
+        ]);
     }
 
     public function fetchImage(Listing $listing)

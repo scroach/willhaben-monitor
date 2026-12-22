@@ -106,14 +106,21 @@ class DashboardController extends AbstractController
         ]);
     }
 
-    #[Route('/dispatch', name: 'dispatch')]
+    #[Route('/dispatch', name: 'dispatch', methods: ['POST'])]
     public function dispatch(MessageBusInterface $bus, EntityManagerInterface $em, Request $request): Response
     {
+        $type = $request->request->getString('type', $request->query->getString('type', ''));
+        if (!$this->isCsrfTokenValid('dispatch', $request->request->getString('_token'))) {
+            $this->addFlash('danger', 'Invalid CSRF token.');
+
+            return $this->redirectToRoute($this->dashboardRouteFor($type));
+        }
+
         $bus->dispatch(new FetchAllListingsMessage(ListingSource::WILLHABEN));
         $bus->dispatch(new FetchAllListingsMessage(ListingSource::IMMOBILIENSCOUT24));
         $em->flush();
 
-        return $this->redirectToRoute($this->dashboardRouteFor($request->query->getString('type', '')));
+        return $this->redirectToRoute($this->dashboardRouteFor($type));
     }
 
     private function dashboardRouteFor(string $type): string
