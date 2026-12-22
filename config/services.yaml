@@ -30,9 +30,8 @@ services:
     GuzzleHttp\ClientInterface:
         alias: GuzzleHttp\Client
 
-    App\WillhabenScraper:
-        arguments:
-            $proxies: '%env(csv:PROXIES)%'
-
     App\Proxy\RandomSource:
         alias: App\Proxy\SystemRandomSource
+
+    App\Proxy\Clock:
+        alias: App\Proxy\SystemClock

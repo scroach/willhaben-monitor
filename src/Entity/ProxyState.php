@@ -16,6 +16,13 @@ use Doctrine\ORM\Mapping as ORM;
 #[ORM\HasLifecycleCallbacks]
 class ProxyState
 {
+    /**
+     * Synthetic row key for the tier 0 direct connection cooldown.
+     */
+    public const DIRECT_KEY = 'direct';
+
+    public const DIRECT_SOURCE = 'direct';
+
     #[ORM\Id]
     #[ORM\GeneratedValue]
     #[ORM\Column]

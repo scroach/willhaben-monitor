@@ -58,6 +58,28 @@ class ProxyStateRepository extends ServiceEntityRepository
     }
 
     /**
+     * Free proxy rows eligible for routing; excludes the synthetic "direct" cooldown row.
+     *
+     * @return ProxyState[]
+     */
+    public function findFreeForRouting(): array
+    {
+        return $this->createQueryBuilder('p')
+            ->andWhere('p.tier = :tier')
+            ->andWhere('p.proxyUrl != :direct')
+            ->setParameter('tier', ProxyTier::FREE)
+            ->setParameter('direct', ProxyState::DIRECT_KEY)
+            ->orderBy('p.id', 'ASC')
+            ->getQuery()
+            ->getResult();
+    }
+
+    public function findDirectState(): ?ProxyState
+    {
+        return $this->findOneBy(['proxyUrl' => ProxyState::DIRECT_KEY]);
+    }
+
+    /**
      * New candidates first, then the least recently used healthy free proxies.
      *
      * @return ProxyState[]
@@ -71,8 +93,10 @@ class ProxyStateRepository extends ServiceEntityRepository
         $base = $this->createQueryBuilder('p')
             ->andWhere('p.state = :state')
             ->andWhere('p.tier = :tier')
+            ->andWhere('p.proxyUrl != :direct')
             ->setParameter('state', ProxyHealth::HEALTHY)
-            ->setParameter('tier', ProxyTier::FREE);
+            ->setParameter('tier', ProxyTier::FREE)
+            ->setParameter('direct', ProxyState::DIRECT_KEY);
 
         $new = (clone $base)
             ->andWhere('p.lastUsedAt IS NULL')
@@ -111,8 +135,10 @@ class ProxyStateRepository extends ServiceEntityRepository
         return $this->createQueryBuilder('p')
             ->andWhere('p.state = :state')
             ->andWhere('p.tier = :tier')
+            ->andWhere('p.proxyUrl != :direct')
             ->setParameter('state', ProxyHealth::HEALTHY)
             ->setParameter('tier', ProxyTier::FREE)
+            ->setParameter('direct', ProxyState::DIRECT_KEY)
             ->orderBy('p.lastUsedAt', 'DESC')
             ->addOrderBy('p.ewmaLatencyMs', 'ASC')
             ->addOrderBy('p.id', 'ASC')

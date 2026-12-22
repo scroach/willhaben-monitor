@@ -8,104 +8,60 @@ use App\Entity\Listing;
 use App\Entity\ListingData;
 use App\Entity\ListingSource;
 use App\Entity\ListingType;
+use App\Entity\ProxyAttempt;
+use App\Entity\ProxyState;
+use App\Enum\ProxyHealth;
+use App\Enum\ProxyOutcome;
+use App\Enum\ProxyTarget;
+use App\Enum\ProxyTier;
 use App\Message\DownloadImagesMessage;
+use App\Proxy\Clock;
+use App\Proxy\ProxyOutcomeClassifier;
+use App\Proxy\ProxySelector;
+use App\Proxy\ProxyStateUpdater;
+use App\Proxy\RandomSource;
+use App\Proxy\RetryBudget;
+use App\Repository\ProxyAttemptRepository;
+use App\Repository\ProxyStateRepository;
 use Doctrine\ORM\EntityManagerInterface;
 use GuzzleHttp\Client;
 use GuzzleHttp\Cookie\CookieJar;
-use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\GuzzleException;
-use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\ResponseException;
 use Psr\Log\LoggerInterface;
-use Symfony\Component\Filesystem\Exception\IOException;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Messenger\MessageBusInterface;
 
 class WillhabenScraper
 {
-    private const MAX_RETRIES = 3;
-    private const MAX_RETRIES_PER_PROXY = 3;
+    private const SEARCH_MAX_ATTEMPTS = 5;
+    private const SEARCH_MAX_SECONDS = 60;
     private const MAX_IMAGE_PROXY_ATTEMPTS = 3;
     private const NO_PROXY_COOLDOWN_SECONDS = 3600;
     private string $debugDir;
     private string $imageDir;
-    private int $noProxyDisabledUntil = 0;
-    private string $noProxyCooldownFile;
-    private string $proxyStatsFile;
 
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
-        private array $proxies,
-        private MessageBusInterface $bus,
-        private LoggerInterface $logger,
+        private readonly ProxySelector $selector,
+        private readonly ProxyStateUpdater $stateUpdater,
+        private readonly ProxyOutcomeClassifier $classifier,
+        private readonly ProxyStateRepository $proxyStates,
+        private readonly ProxyAttemptRepository $proxyAttempts,
+        private readonly MessageBusInterface $bus,
+        private readonly LoggerInterface $logger,
+        private readonly Clock $clock,
+        private readonly RandomSource $random,
         Kernel $kernel,
     ) {
         $this->debugDir = $kernel->getProjectDir().'/var/debug/';
         $this->imageDir = $kernel->getProjectDir().'/public/willhaben_images/';
-        $this->noProxyCooldownFile = $kernel->getProjectDir().'/var/image_no_proxy_cooldown.txt';
-        $this->proxyStatsFile = $kernel->getProjectDir().'/var/proxies_stats.txt';
     }
 
     public function scrape(): void
     {
         $this->searchPages('https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote', ListingType::HOUSE);
         $this->searchPages('https://www.willhaben.at/iad/immobilien/grundstuecke/grundstueck-angebote', ListingType::LAND);
-    }
-
-    private function fetchRandomProxy(): string
-    {
-        if (!$this->proxies) {
-            $this->logger->notice("no proxies left... fetching new ones...");
-            $this->proxies = $this->fetchProxies();
-        }
-
-        if (!$this->proxies) {
-            throw new \RuntimeException('No proxies available: the proxy list is still empty after refetching.');
-        }
-
-        return $this->proxies[array_rand($this->proxies)];
-    }
-
-    protected function fetchProxies(): array
-    {
-        $client = new Client([]);
-
-        $proxis = $client->get('https://spys.me/proxy.txt');
-        $contents = $proxis->getBody()->getContents();
-
-        // fetch all proxies that have the Anonymous or High Anonymous flag
-
-        preg_match_all('/([\d.:]+) \w{2}-[AH]!?/', $contents, $matches);
-
-        $this->logger->notice("got ".count($matches[1])." proxies");
-
-        return $matches[1];
-    }
-
-    private function blacklistProxy(string $proxy): void
-    {
-        unset($this->proxies[array_search($proxy, $this->proxies, true)]);
-        $this->logger->info("banned proxy, got ".count($this->proxies)." left");
-        $this->logProxy($proxy, false);
-    }
-
-    private function logProxy(string $proxy, bool $isGood): void
-    {
-        try {
-            $filesystem = new Filesystem();
-            if (!$filesystem->exists($this->proxyStatsFile)) {
-                $filesystem->mkdir(\dirname($this->proxyStatsFile));
-                touch($this->proxyStatsFile);
-                chmod($this->proxyStatsFile, 0664);
-            }
-            $proxyStats = json_decode(file_get_contents($this->proxyStatsFile), true);
-            $proxyStats = $proxyStats ?: [];
-            $proxyStats[$proxy] ??= ['good' => 0, 'bad' => 0];
-            $proxyStats[$proxy][$isGood ? 'good' : 'bad']++;
-
-            file_put_contents($this->proxyStatsFile, json_encode($proxyStats, JSON_PRETTY_PRINT));
-        } catch (\Throwable $e) {
-            $this->logger->error($e->getMessage());
-        }
     }
 
     private function searchPages(string $url, ListingType $type): void
@@ -157,79 +113,142 @@ class WillhabenScraper
 
     function doSearchRequest(string $url, int $currentPage): ListingsResult
     {
+        // Search never falls back to a direct connection: only DB-backed HTTP proxies are eligible.
         $client = $this->createSearchClient();
+        $startedAt = hrtime(true);
+        $budget = new RetryBudget(self::SEARCH_MAX_ATTEMPTS, self::SEARCH_MAX_SECONDS);
+        $triedHosts = [];
+        $attempts = 0;
 
-        $requestId = time();
-        $requestRetry = 0;
-        do {
-            $requestRetry++;
-            $proxyRetry = 0;
-            $randomProxy = $this->fetchRandomProxy();
-            $this->logger->info("using proxy: $randomProxy");
-            do {
-                try {
-                    // https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote?0%5BareaId%5D=6&1%5BNO_OF_ROOMS_BUCKET%5D=4X4&2%5BNO_OF_ROOMS_BUCKET%5D=5X5&3%5BNO_OF_ROOMS_BUCKET%5D=6X9&4%5BESTATE_SIZE%2FLIVING_AREA_FROM%5D=95&5%5Brows%5D=200&6%5Bpage%5D=1
-                    // https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote?0%5BareaId%5D=6&1%5BNO_OF_ROOMS_BUCKET%5D=4X4&2%5BNO_OF_ROOMS_BUCKET%5D=5X5&3%5BNO_OF_ROOMS_BUCKET%5D=6X9&4%5BESTATE_SIZE/LIVING_AREA_FROM%5D=95&5%5Brows%5D=200&6%5Bpage%5D=1&sfId=60919f25-e533-4c18-80d9-6fcea1d01901&rows=30&isNavigation=true&areaId=6&page=1
-                    $params = [
-                        'areaId' => 6,
-                        'rows' => 200,
-                        'page' => $currentPage,
-                    ];
+        while ($budget->canAttempt($attempts, $this->elapsedSeconds($startedAt))) {
+            $now = $this->clock->now();
+            $selected = $this->selector->select(
+                $this->proxyStates->findFreeForRouting(),
+                $triedHosts,
+                $now,
+                1,
+            );
 
-                    $query = \GuzzleHttp\Psr7\Query::build($params);
-
-                    $response = $client->get($url, [
-                        'proxy' => $randomProxy,
-                        'query' => $query,
-                        'headers' => ['Accept-Encoding' => 'gzip'],
-                    ]);
-
-                    $this->debugLog($requestId, (string)$response->getBody(), 'Response Success');
-                    $this->logProxy($randomProxy, true);
-
-                    $result = (string)$response->getBody();
-                    $result = explode('<script id="__NEXT_DATA__" type="application/json">', $result)[1];
-                    $result = explode('</script>', $result)[0];
-                    $result = json_decode($result, true);
-
-                    return ListingsResult::fromJson($result);
-                } catch (ConnectException $exception) {
-                    $this->debugLog($requestId, $exception->getMessage(), 'Request failed');
-                    $this->logger->error("request failed, retrying in 10... ".$exception->getMessage());
-                    $proxyRetry++;
-                    sleep(10);
-                } catch (RequestException $exception) {
-                    $failedBody = (string) $exception->getResponse()?->getBody();
-                    $this->debugLog($requestId, $exception->getMessage(), 'Request failed');
-                    $this->debugLog($requestId, $failedBody, 'Response Body');
-                    $this->debugLog($requestId, json_encode($exception->getResponse()?->getHeaders() ?? [], JSON_PRETTY_PRINT), 'Response Body');
-
-                    if (str_contains($failedBody, 'IP address is blocked') || str_contains($failedBody, 'IP-Adresse wurde blockiert')) {
-                        $this->logger->warning("IP / proxy is blocked by willhaben, no need to retry...");
-                        $proxyRetry = self::MAX_RETRIES_PER_PROXY;
-                    } else {
-                        $this->logger->error("request failed, retrying in 10... ".$exception->getMessage());
-                        $proxyRetry++;
-                        sleep(10);
-                    }
-                } catch (GuzzleException $exception) {
-                    $this->debugLog($requestId, $exception->getMessage(), 'Request failed');
-                    $this->logger->error("request failed, retrying in 10... ".$exception->getMessage());
-                    $proxyRetry++;
-                    sleep(10);
+            if ($selected === []) {
+                if ($attempts === 0) {
+                    throw new \RuntimeException(
+                        'No eligible free proxy is available for willhaben search. Run `bin/console app:proxies:refresh` to populate the proxy pool.',
+                    );
                 }
-            } while ($proxyRetry < self::MAX_RETRIES_PER_PROXY);
 
-            $this->blacklistProxy($randomProxy);
-            $this->logger->warning("proxy: $randomProxy is no good :(");
-        } while ($requestRetry < self::MAX_RETRIES);
+                break;
+            }
+
+            $state = $selected[0];
+            $proxyHost = (string) $state->getProxyUrl();
+            $triedHosts[] = $proxyHost;
+            $attempts++;
+            $this->logger->info("using proxy: $proxyHost");
+
+            $requestId = $now->getTimestamp();
+            $started = hrtime(true);
+            $status = null;
+            $body = null;
+            $error = null;
+
+            try {
+                // https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote?0%5BareaId%5D=6&1%5BNO_OF_ROOMS_BUCKET%5D=4X4&2%5BNO_OF_ROOMS_BUCKET%5D=5X5&3%5BNO_OF_ROOMS_BUCKET%5D=6X9&4%5BESTATE_SIZE%2FLIVING_AREA_FROM%5D=95&5%5Brows%5D=200&6%5Bpage%5D=1
+                // https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote?0%5BareaId%5D=6&1%5BNO_OF_ROOMS_BUCKET%5D=4X4&2%5BNO_OF_ROOMS_BUCKET%5D=5X5&3%5BNO_OF_ROOMS_BUCKET%5D=6X9&4%5BESTATE_SIZE/LIVING_AREA_FROM%5D=95&5%5Brows%5D=200&6%5Bpage%5D=1&sfId=60919f25-e533-4c18-80d9-6fcea1d01901&rows=30&isNavigation=true&areaId=6&page=1
+                $params = [
+                    'areaId' => 6,
+                    'rows' => 200,
+                    'page' => $currentPage,
+                ];
+
+                $query = \GuzzleHttp\Psr7\Query::build($params);
+
+                $response = $client->get($url, [
+                    'proxy' => $this->proxyOption($proxyHost),
+                    'query' => $query,
+                    'headers' => ['Accept-Encoding' => 'gzip'],
+                    'http_errors' => false,
+                ]);
+
+                $status = $response->getStatusCode();
+                $body = (string) $response->getBody();
+                $this->debugLog($requestId, $body, 'Response Success');
+            } catch (GuzzleException $exception) {
+                $error = $exception::class.': '.$exception->getMessage();
+                $this->debugLog($requestId, $error, 'Request failed');
+            }
+
+            $result = null;
+            $outcome = $this->classifier->classify($status, $error, $body, ProxyTarget::WILLHABEN_SEARCH);
+            if ($outcome === ProxyOutcome::SUCCESS) {
+                $result = $this->parseSearchResult($body ?? '');
+                if ($result === null) {
+                    $outcome = ProxyOutcome::TARGET_ERROR;
+                }
+            }
+
+            $latencyMs = $this->elapsedMs($started);
+            $this->recordProxyAttempt(
+                $proxyHost,
+                ProxyTarget::WILLHABEN_SEARCH,
+                $outcome,
+                $latencyMs,
+                $body !== null ? strlen($body) : null,
+                $now,
+            );
+            $this->stateUpdater->apply($state, $outcome, $now, (float) $latencyMs);
+            $this->entityManager->flush();
+
+            if ($result !== null) {
+                return $result;
+            }
+
+            if ($outcome === ProxyOutcome::BLOCKED) {
+                $this->logger->warning("proxy: $proxyHost is blocked by willhaben");
+            } else {
+                $this->logger->warning("proxy: $proxyHost failed with outcome {$outcome->value}");
+            }
+        }
+
+        $premiumResult = $this->tryPremiumSearchProxy($url, $currentPage);
+        if ($premiumResult !== null) {
+            return $premiumResult;
+        }
 
         throw new \RuntimeException(sprintf(
             'Could not fetch search results for %s page %d after %d proxy attempts.',
             $url,
             $currentPage,
-            self::MAX_RETRIES,
+            $attempts,
         ));
+    }
+
+    /**
+     * Phase 5 hook: premium (tier 2) search routing is not implemented yet.
+     */
+    protected function tryPremiumSearchProxy(string $url, int $currentPage): ?ListingsResult
+    {
+        return null;
+    }
+
+    private function parseSearchResult(string $body): ?ListingsResult
+    {
+        $marker = '<script id="__NEXT_DATA__" type="application/json">';
+        if (!str_contains($body, $marker)) {
+            return null;
+        }
+
+        $json = explode($marker, $body, 2)[1];
+        if (!str_contains($json, '</script>')) {
+            return null;
+        }
+
+        $json = explode('</script>', $json, 2)[0];
+        $data = json_decode($json, true);
+        if (!is_array($data) || !is_array($data['props']['pageProps']['searchResult'] ?? null)) {
+            return null;
+        }
+
+        return ListingsResult::fromJson($data);
     }
 
     protected function createSearchClient(): Client
@@ -262,46 +281,91 @@ class WillhabenScraper
             $this->logger->info('Downloading image '.$imageUrl.' ('.($i+1).'/'.count($imageUrls).')');
             $downloaded = false;
 
-            $noProxyDisabledUntil = $this->getNoProxyDisabledUntil();
-            if (time() < $noProxyDisabledUntil) {
-                $this->logger->info(sprintf(
-                    'Skipping direct image download during no-proxy cooldown until %s',
-                    date(DATE_ATOM, $noProxyDisabledUntil),
-                ));
-            } else {
+            $now = $this->clock->now();
+            if ($this->isDirectAllowed($now)) {
                 try {
                     $this->downloadImage($this->setupClient(['proxy' => '']), $remoteUrl, $localPath);
                     $downloaded = true;
                     $this->logger->info('Downloaded image '.$imageUrl.' via direct connection');
                 } catch (\RuntimeException $exception) {
-                    $status = $exception instanceof RequestException
-                        ? $exception->getResponse()?->getStatusCode()
+                    $status = $exception instanceof ResponseException
+                        ? $exception->getResponse()->getStatusCode()
                         : null;
                     $reason = $status === 403
                         ? 'willhaben returned HTTP 403'
                         : $exception->getMessage();
-                    $this->disableNoProxy($reason);
-                    $this->logger->warning('Direct image download failed; falling back to proxies: '.$exception->getMessage());
+                    $this->recordDirectFailure($exception, $now);
+                    $this->logger->warning('Direct image download failed; falling back to proxies: '.$reason);
+                }
+            } else {
+                $directState = $this->proxyStates->findDirectState();
+                $this->logger->info(sprintf(
+                    'Skipping direct image download during no-proxy cooldown until %s',
+                    $directState?->getCooldownUntil()?->format(DATE_ATOM) ?? 'unknown',
+                ));
+            }
+
+            if (!$downloaded) {
+                $triedHosts = [];
+                for ($attempt = 0; $attempt < self::MAX_IMAGE_PROXY_ATTEMPTS; $attempt++) {
+                    $now = $this->clock->now();
+                    $selected = $this->selector->select(
+                        $this->proxyStates->findFreeForRouting(),
+                        $triedHosts,
+                        $now,
+                        1,
+                    );
+
+                    if ($selected === []) {
+                        $this->logger->error('No eligible free proxy available for image '.$imageUrl);
+                        break;
+                    }
+
+                    $state = $selected[0];
+                    $proxyHost = (string) $state->getProxyUrl();
+                    $triedHosts[] = $proxyHost;
+
+                    $started = hrtime(true);
+                    $status = null;
+                    $body = null;
+
+                    try {
+                        $this->downloadImage($this->setupClient(['proxy' => $this->proxyOption($proxyHost)]), $remoteUrl, $localPath);
+                        $downloaded = true;
+                        $outcome = ProxyOutcome::SUCCESS;
+                        $this->logger->info('Downloaded image '.$imageUrl.' via proxy '.$proxyHost);
+                    } catch (\RuntimeException $exception) {
+                        $response = $exception instanceof ResponseException ? $exception->getResponse() : null;
+                        if ($response !== null) {
+                            $status = $response->getStatusCode();
+                            $body = (string) $response->getBody();
+                        }
+                        $outcome = $this->classifyDownloadFailure($exception, $status, $body);
+                        $this->logger->error('Download of image via proxy '.$proxyHost.' failed: '.$exception->getMessage());
+                    }
+
+                    $latencyMs = $this->elapsedMs($started);
+                    $this->recordProxyAttempt(
+                        $proxyHost,
+                        ProxyTarget::WILLHABEN_IMAGE,
+                        $outcome,
+                        $latencyMs,
+                        $body !== null ? strlen($body) : null,
+                        $now,
+                    );
+                    $this->stateUpdater->apply($state, $outcome, $now, (float) $latencyMs);
+                    $this->entityManager->flush();
+
+                    if ($downloaded) {
+                        break;
+                    }
                 }
             }
 
             if (!$downloaded) {
-                $proxyAttempts = $this->pickImageProxies(self::MAX_IMAGE_PROXY_ATTEMPTS);
-                if (!$proxyAttempts) {
-                    $this->logger->error('No proxy available for image '.$imageUrl);
-                }
-
-                foreach ($proxyAttempts as $proxy) {
-                    try {
-                        $this->downloadImage($this->setupClient(['proxy' => $proxy]), $remoteUrl, $localPath);
-                        $downloaded = true;
-                        $this->logger->info('Downloaded image '.$imageUrl.' via proxy '.$proxy);
-                        $this->logProxy($proxy, true);
-                        break;
-                    } catch (\RuntimeException $exception) {
-                        $this->logger->error('Download of image via proxy '.$proxy.' failed: '.$exception->getMessage());
-                        $this->logProxy($proxy, false);
-                    }
+                $downloaded = $this->tryPremiumImageProxy($remoteUrl, $localPath);
+                if ($downloaded) {
+                    $this->logger->info('Downloaded image '.$imageUrl.' via premium proxy');
                 }
             }
 
@@ -313,8 +377,21 @@ class WillhabenScraper
         }
 
         if ($downloadedSomething) {
-            sleep(rand(10, 30));
+            $this->pause(10 + (int) floor($this->random->nextFloat() * 21));
         }
+    }
+
+    /**
+     * Phase 5 hook: premium (tier 2) image routing is not implemented yet.
+     */
+    protected function tryPremiumImageProxy(string $remoteUrl, string $localPath): bool
+    {
+        return false;
+    }
+
+    protected function pause(int $seconds): void
+    {
+        sleep($seconds);
     }
 
     private function downloadImage(Client $client, string $remoteUrl, string $localPath): void
@@ -335,60 +412,114 @@ class WillhabenScraper
         (new Filesystem())->appendToFile($localPath, $response->getBody()->getContents());
     }
 
-    private function getNoProxyDisabledUntil(): int
+    private function classifyDownloadFailure(\RuntimeException $exception, ?int $status, ?string $body): ProxyOutcome
     {
-        $until = $this->noProxyDisabledUntil;
-        $filesystem = new Filesystem();
-
-        if ($filesystem->exists($this->noProxyCooldownFile)) {
-            try {
-                $storedUntil = (int) trim($filesystem->readFile($this->noProxyCooldownFile));
-                $until = max($until, $storedUntil);
-            } catch (IOException $exception) {
-                $this->logger->error('Could not read no-proxy image cooldown: '.$exception->getMessage());
-            }
+        if ($status !== null) {
+            return $this->classifier->classify($status, $exception->getMessage(), $body, ProxyTarget::WILLHABEN_IMAGE);
         }
 
-        return $until;
+        if (str_starts_with($exception->getMessage(), 'Unexpected image response')) {
+            return ProxyOutcome::TARGET_ERROR;
+        }
+
+        return $this->classifier->classify(
+            null,
+            $exception::class.': '.$exception->getMessage(),
+            null,
+            ProxyTarget::WILLHABEN_IMAGE,
+        );
     }
 
-    private function disableNoProxy(string $reason): void
+    private function isDirectAllowed(\DateTimeImmutable $now): bool
     {
-        $until = time() + self::NO_PROXY_COOLDOWN_SECONDS;
-        $this->noProxyDisabledUntil = $until;
+        $state = $this->proxyStates->findDirectState();
+        if ($state === null) {
+            return true;
+        }
 
-        try {
-            (new Filesystem())->dumpFile($this->noProxyCooldownFile, (string) $until);
-        } catch (IOException $exception) {
-            $this->logger->error('Could not persist no-proxy image cooldown to '.$this->noProxyCooldownFile.': '.$exception->getMessage());
+        if ($state->getState() === ProxyHealth::DEAD) {
+            return false;
+        }
+
+        if ($state->getState() === ProxyHealth::COOLING) {
+            $cooldownUntil = $state->getCooldownUntil();
+
+            return $cooldownUntil === null || $cooldownUntil <= $now;
+        }
+
+        return true;
+    }
+
+    private function recordDirectFailure(\RuntimeException $exception, \DateTimeImmutable $now): void
+    {
+        $response = $exception instanceof ResponseException ? $exception->getResponse() : null;
+        $status = $response?->getStatusCode();
+        $body = $response !== null ? (string) $response->getBody() : null;
+        $outcome = $this->classifyDownloadFailure($exception, $status, $body);
+
+        $state = $this->proxyStates->findDirectState();
+        if ($state === null) {
+            $state = (new ProxyState())
+                ->setProxyUrl(ProxyState::DIRECT_KEY)
+                ->setTier(ProxyTier::FREE)
+                ->setSource(ProxyState::DIRECT_SOURCE);
+            $this->proxyStates->save($state);
+        }
+
+        $state->setState(ProxyHealth::COOLING)
+            ->setFailCount($state->getFailCount() + 1)
+            ->setConsecutiveFailures($state->getConsecutiveFailures() + 1)
+            ->setCooldownUntil($now->modify(sprintf('+%d seconds', self::NO_PROXY_COOLDOWN_SECONDS)))
+            ->setLastUsedAt($now);
+
+        if ($outcome === ProxyOutcome::BLOCKED) {
+            $state->setBlockCount($state->getBlockCount() + 1);
         }
 
         $this->logger->warning(sprintf(
-            'Disabling direct (no-proxy) image downloads for %d seconds until %s: %s',
+            'Disabling direct (no-proxy) image downloads for %d seconds until %s',
             self::NO_PROXY_COOLDOWN_SECONDS,
-            date(DATE_ATOM, $until),
-            $reason,
+            $state->getCooldownUntil()?->format(DATE_ATOM) ?? 'unknown',
         ));
+
+        $this->entityManager->flush();
     }
 
-    /**
-     * @return string[]
-     */
-    private function pickImageProxies(int $limit): array
+    private function recordProxyAttempt(
+        string $proxyHost,
+        ProxyTarget $target,
+        ProxyOutcome $outcome,
+        ?int $latencyMs,
+        ?int $bytes,
+        \DateTimeImmutable $now,
+    ): void {
+        $attempt = (new ProxyAttempt())
+            ->setProxyHost($proxyHost)
+            ->setTarget($target)
+            ->setOutcome($outcome)
+            ->setLatencyMs($latencyMs)
+            ->setBytes($bytes)
+            ->setCreatedAt($now);
+        $this->proxyAttempts->save($attempt);
+    }
+
+    private function proxyOption(string $proxyHost): string
     {
-        if (!$this->proxies) {
-            try {
-                $this->fetchRandomProxy();
-            } catch (\RuntimeException|\ValueError $exception) {
-                $this->logger->error('Could not fetch proxies for image download: '.$exception->getMessage());
-                return [];
-            }
+        if (str_starts_with($proxyHost, 'http://') || str_starts_with($proxyHost, 'https://')) {
+            return $proxyHost;
         }
 
-        $proxies = array_values(array_unique($this->proxies));
-        shuffle($proxies);
+        return 'http://'.$proxyHost;
+    }
 
-        return array_slice($proxies, 0, $limit);
+    private function elapsedMs(int $startedNs): int
+    {
+        return (int) round((hrtime(true) - $startedNs) / 1_000_000);
+    }
+
+    private function elapsedSeconds(int $startedNs): float
+    {
+        return (hrtime(true) - $startedNs) / 1e9;
     }
 
     private function hasMissingImages(ListingData $listingData): bool
@@ -419,7 +550,7 @@ class WillhabenScraper
         $filesystem->appendToFile($logFile, $content."\r\n");
     }
 
-    private function setupClient(array $customOptions = []): Client
+    protected function setupClient(array $customOptions = []): Client
     {
         return new Client([
             // Follow redirects automatically (like a browser)
