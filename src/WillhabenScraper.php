@@ -16,6 +16,7 @@ use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\RequestException;
 use Psr\Log\LoggerInterface;
+use Symfony\Component\Filesystem\Exception\IOException;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Messenger\MessageBusInterface;
 
@@ -23,8 +24,12 @@ class WillhabenScraper
 {
     private const MAX_RETRIES = 3;
     private const MAX_RETRIES_PER_PROXY = 3;
+    private const MAX_IMAGE_PROXY_ATTEMPTS = 3;
+    private const NO_PROXY_COOLDOWN_SECONDS = 3600;
     private string $debugDir;
     private string $imageDir;
+    private int $noProxyDisabledUntil = 0;
+    private string $noProxyCooldownFile;
 
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
@@ -35,6 +40,7 @@ class WillhabenScraper
     ) {
         $this->debugDir = $kernel->getProjectDir().'/var/debug/';
         $this->imageDir = $kernel->getProjectDir().'/public/willhaben_images/';
+        $this->noProxyCooldownFile = $kernel->getProjectDir().'/var/image_no_proxy_cooldown.txt';
     }
 
     public function scrape(): void
@@ -222,40 +228,145 @@ class WillhabenScraper
         $downloadedSomething = false;
         $filesystem = new Filesystem();
 
-        $clients = [
-            'default' => $this->setupClient(['proxy' => '']),
-            'withProxy' => $this->setupClient(['proxy' => $this->fetchRandomProxy()]),
-        ];
-
         foreach ($imageUrls as $i => $imageUrl) {
             $localPath = $this->imageDir.$imageUrl;
             $remoteUrl = $imageBaseUrl.$imageUrl;
 
-            if (!$filesystem->exists($localPath)) {
-                $this->logger->info('Downloading image '.$imageUrl.' ('.($i+1).'/'.count($imageUrls).')');
+            if ($filesystem->exists($localPath)) {
+                $this->logger->info('Skipping existing image '.$imageUrl);
+                continue;
+            }
 
-                foreach ($clients as $clientKey => $client) {
+            $this->logger->info('Downloading image '.$imageUrl.' ('.($i+1).'/'.count($imageUrls).')');
+            $downloaded = false;
+
+            $noProxyDisabledUntil = $this->getNoProxyDisabledUntil();
+            if (time() < $noProxyDisabledUntil) {
+                $this->logger->info(sprintf(
+                    'Skipping direct image download during no-proxy cooldown until %s',
+                    date(DATE_ATOM, $noProxyDisabledUntil),
+                ));
+            } else {
+                try {
+                    $this->downloadImage($this->setupClient(['proxy' => '']), $remoteUrl, $localPath);
+                    $downloaded = true;
+                    $this->logger->info('Downloaded image '.$imageUrl.' via direct connection');
+                } catch (\RuntimeException $exception) {
+                    $status = $exception instanceof RequestException
+                        ? $exception->getResponse()?->getStatusCode()
+                        : null;
+                    $reason = $status === 403
+                        ? 'willhaben returned HTTP 403'
+                        : $exception->getMessage();
+                    $this->disableNoProxy($reason);
+                    $this->logger->warning('Direct image download failed; falling back to proxies: '.$exception->getMessage());
+                }
+            }
+
+            if (!$downloaded) {
+                $proxyAttempts = $this->pickImageProxies(self::MAX_IMAGE_PROXY_ATTEMPTS);
+                if (!$proxyAttempts) {
+                    $this->logger->error('No proxy available for image '.$imageUrl);
+                }
+
+                foreach ($proxyAttempts as $proxy) {
                     try {
-                        $response = $client->get($remoteUrl, [
-                            'headers' => ['Accept-Encoding' => 'gzip'],
-                        ]);
-
-                        $filesystem->appendToFile($localPath, $response->getBody()->getContents());
-                        $downloadedSomething = true;
-                        $this->logger->info('Downloaded image '.$imageUrl.' ('.($i+1).'/'.count($imageUrls).') via '.$clientKey);
-                        continue 2;
-                    } catch (ConnectException|RequestException|GuzzleException $exception) {
-                        $this->logger->error("Download of image via client $clientKey failed: ".$exception->getMessage());
+                        $this->downloadImage($this->setupClient(['proxy' => $proxy]), $remoteUrl, $localPath);
+                        $downloaded = true;
+                        $this->logger->info('Downloaded image '.$imageUrl.' via proxy '.$proxy);
+                        $this->logProxy($proxy, true);
+                        break;
+                    } catch (\RuntimeException $exception) {
+                        $this->logger->error('Download of image via proxy '.$proxy.' failed: '.$exception->getMessage());
+                        $this->logProxy($proxy, false);
                     }
                 }
+            }
+
+            if ($downloaded) {
+                $downloadedSomething = true;
             } else {
-                $this->logger->info('Skipping existing image '.$imageUrl);
+                $this->logger->error('Could not download image '.$imageUrl.' after all attempts');
             }
         }
 
-        if($downloadedSomething) {
+        if ($downloadedSomething) {
             sleep(rand(10, 30));
         }
+    }
+
+    private function downloadImage(Client $client, string $remoteUrl, string $localPath): void
+    {
+        $response = $client->get($remoteUrl, [
+            'headers' => ['Accept-Encoding' => 'gzip'],
+        ]);
+
+        $contentType = strtolower($response->getHeaderLine('Content-Type'));
+        if (!str_starts_with($contentType, 'image/')) {
+            throw new \RuntimeException(sprintf(
+                'Unexpected image response: HTTP %d, content-type "%s"',
+                $response->getStatusCode(),
+                $contentType,
+            ));
+        }
+
+        (new Filesystem())->appendToFile($localPath, $response->getBody()->getContents());
+    }
+
+    private function getNoProxyDisabledUntil(): int
+    {
+        $until = $this->noProxyDisabledUntil;
+        $filesystem = new Filesystem();
+
+        if ($filesystem->exists($this->noProxyCooldownFile)) {
+            try {
+                $storedUntil = (int) trim($filesystem->readFile($this->noProxyCooldownFile));
+                $until = max($until, $storedUntil);
+            } catch (IOException $exception) {
+                $this->logger->error('Could not read no-proxy image cooldown: '.$exception->getMessage());
+            }
+        }
+
+        return $until;
+    }
+
+    private function disableNoProxy(string $reason): void
+    {
+        $until = time() + self::NO_PROXY_COOLDOWN_SECONDS;
+        $this->noProxyDisabledUntil = $until;
+
+        try {
+            (new Filesystem())->dumpFile($this->noProxyCooldownFile, (string) $until);
+        } catch (IOException $exception) {
+            $this->logger->error('Could not persist no-proxy image cooldown to '.$this->noProxyCooldownFile.': '.$exception->getMessage());
+        }
+
+        $this->logger->warning(sprintf(
+            'Disabling direct (no-proxy) image downloads for %d seconds until %s: %s',
+            self::NO_PROXY_COOLDOWN_SECONDS,
+            date(DATE_ATOM, $until),
+            $reason,
+        ));
+    }
+
+    /**
+     * @return string[]
+     */
+    private function pickImageProxies(int $limit): array
+    {
+        if (!$this->proxies) {
+            try {
+                $this->fetchRandomProxy();
+            } catch (\RuntimeException|\ValueError $exception) {
+                $this->logger->error('Could not fetch proxies for image download: '.$exception->getMessage());
+                return [];
+            }
+        }
+
+        $proxies = array_values(array_unique($this->proxies));
+        shuffle($proxies);
+
+        return array_slice($proxies, 0, $limit);
     }
 
     private function hasMissingImages(ListingData $listingData): bool
