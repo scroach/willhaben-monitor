@@ -19,3 +19,18 @@ vendor/bin/phpunit
 - `GET /update-aggregated-data`, `GET /render-listing-rows` — dashboard data helpers.
 
 Runtime state is written under `var/`, including `var/proxies_stats.txt` (proxy success/failure counters) and `var/image_no_proxy_cooldown.txt`. Proxy refresh tooling is documented in `proxies/README.md`.
+
+## Data model
+
+Proxy management uses four Doctrine tables:
+
+- `proxy_state` — per-proxy health, tier, counters, cooldown, and EWMA latency, keyed by normalized `host:port` (no credentials).
+- `proxy_attempt` — append-only attempt log (target, outcome, latency, bytes) used for success rates and pruning.
+- `premium_usage` — premium proxy traffic in bytes per target, summed by calendar month for budgeting.
+- `premium_proxy` — configured premium proxies with the full URL encrypted at rest.
+
+`premium_proxy` encryption uses libsodium via `App\Service\SecretBox`, keyed by the required `PREMIUM_PROXY_KEY` environment variable (base64-encoded 32 bytes). Set it in `.env.local` or the deployment environment; generate one with:
+
+```bash
+php -r 'echo base64_encode(random_bytes(32));'
+```
