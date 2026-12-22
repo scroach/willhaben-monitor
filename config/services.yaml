@@ -26,3 +26,6 @@ services:
     App\WillhabenScraper:
         arguments:
             $proxies: '%env(csv:PROXIES)%'
+
+    App\Proxy\RandomSource:
+        alias: App\Proxy\SystemRandomSource
