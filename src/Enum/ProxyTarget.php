@@ -11,4 +11,5 @@ enum ProxyTarget: string
     case IMMOSCOUT_SEARCH = 'immoscout_search';
     case IMMOSCOUT_IMAGE = 'immoscout_image';
     case DIRECT_IMAGE = 'direct_image';
+    case NEUTRAL = 'neutral';
 }

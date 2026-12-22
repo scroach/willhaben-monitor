@@ -118,6 +118,8 @@ final class PremiumBudget
             ProxyTarget::WILLHABEN_SEARCH, ProxyTarget::IMMOSCOUT_SEARCH => $this->searchShare,
             // DIRECT_IMAGE is grouped with image targets conservatively until confirmed otherwise.
             ProxyTarget::WILLHABEN_IMAGE, ProxyTarget::IMMOSCOUT_IMAGE, ProxyTarget::DIRECT_IMAGE => $this->imageShare,
+            // Neutral prefilter probes do not consume premium traffic budget.
+            ProxyTarget::NEUTRAL => 0.0,
         };
 
         return (int) round($this->monthlyCapBytes * $share);

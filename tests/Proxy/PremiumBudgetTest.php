@@ -45,6 +45,7 @@ final class PremiumBudgetTest extends TestCase
         $this->assertSame(270_000_000, $budget->shareBytesFor(ProxyTarget::IMMOSCOUT_SEARCH));
         $this->assertSame(180_000_000, $budget->shareBytesFor(ProxyTarget::WILLHABEN_IMAGE));
         $this->assertSame(180_000_000, $budget->shareBytesFor(ProxyTarget::IMMOSCOUT_IMAGE));
+        $this->assertSame(0, $budget->shareBytesFor(ProxyTarget::NEUTRAL));
 
         $this->assertTrue($budget->canSpend(ProxyTarget::WILLHABEN_SEARCH, 0, 270_000_000));
         $this->assertFalse($budget->canSpend(ProxyTarget::WILLHABEN_SEARCH, 0, 270_000_001));
