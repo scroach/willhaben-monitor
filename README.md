@@ -18,7 +18,7 @@ vendor/bin/phpunit
 - `POST /dispatch` — dispatches `FetchAllListingsMessage` for both sources. This endpoint is **POST-only** and requires the CSRF token generated with `csrf_token('dispatch')` (sent as the `_token` form field); the dashboard button submits this form. Requests with a missing or invalid token are redirected back with a danger flash message.
 - `GET /update-aggregated-data`, `GET /render-listing-rows` — dashboard data helpers.
 
-Runtime state is stored in the database (`proxy_state` and `proxy_attempt`). Debug HTTP logs are still written under `var/debug/`. Legacy Python refresh scripts are documented in `proxies/README.md`.
+Runtime state is stored in the database (`proxy_state` and `proxy_attempt`). Debug HTTP logs are still written under `var/debug/`.
 
 ## Proxy refresh commands
 
