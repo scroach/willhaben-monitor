@@ -8,18 +8,17 @@ use App\Entity\Listing;
 use App\Entity\ListingData;
 use App\Entity\ListingSource;
 use App\Entity\ListingType;
+use App\Proxy\RetryPolicy;
 use Doctrine\ORM\EntityManagerInterface;
 use GuzzleHttp\Client;
 use GuzzleHttp\Cookie\CookieJar;
 use GuzzleHttp\Exception\GuzzleException;
-use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\ResponseException;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Filesystem\Filesystem;
 
 class ImmobilienScout24Scraper
 {
-    private const MAX_RETRIES = 3;
-
     private const REGION = 'steiermark';
 
     private const SEARCH_PATHS = [
@@ -78,6 +77,7 @@ class ImmobilienScout24Scraper
 
     private string $imageDir;
     private ?Client $client = null;
+    private ?RetryPolicy $retryPolicy = null;
 
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
@@ -139,7 +139,7 @@ class ImmobilienScout24Scraper
                 break;
             }
 
-            $this->sleep($minDelay, $maxDelay);
+            $this->retryPolicy()->pause($minDelay, $maxDelay);
             $currentPage++;
         }
 
@@ -156,10 +156,10 @@ class ImmobilienScout24Scraper
             : rtrim($path, '/').'/seite-'.$currentPage;
 
         $client = $this->getClient();
-        $lastException = null;
+        $retryPolicy = $this->retryPolicy();
 
-        for ($attempt = 1; $attempt <= self::MAX_RETRIES; $attempt++) {
-            try {
+        $result = $retryPolicy->run(
+            operation: function () use ($client, $url): ImmobilienScout24ListingsResult {
                 $response = $client->post('https://www.immobilienscout24.at/portal/graphql', [
                     'json' => [
                         'operationName' => 'getDataByURL',
@@ -189,43 +189,39 @@ class ImmobilienScout24Scraper
                 }
 
                 return ImmobilienScout24ListingsResult::fromGraphQL($data);
-            } catch (GuzzleException $exception) {
-                $lastException = $exception;
-                $statusCode = $exception instanceof RequestException
-                    ? $exception->getResponse()?->getStatusCode()
-                    : null;
+            },
+            onFailure: function (int $attempt, \Throwable $exception, int $maxAttempts): void {
+                if ($exception instanceof GuzzleException) {
+                    $statusCode = $exception instanceof ResponseException
+                        ? $exception->getResponse()->getStatusCode()
+                        : null;
 
-                $waitSeconds = in_array($statusCode, [403, 429], true)
-                    ? 30 * $attempt
-                    : 5 * $attempt;
+                    $this->logger->warning(sprintf(
+                        'ImmoScout24 request failed (attempt %d/%d, status %s): %s',
+                        $attempt,
+                        $maxAttempts,
+                        $statusCode ?? 'n/a',
+                        $exception->getMessage(),
+                    ));
 
-                $this->logger->warning(sprintf(
-                    'ImmoScout24 request failed (attempt %d/%d, status %s): %s',
-                    $attempt,
-                    self::MAX_RETRIES,
-                    $statusCode ?? 'n/a',
-                    $exception->getMessage(),
-                ));
-
-                if ($attempt < self::MAX_RETRIES) {
-                    sleep($waitSeconds);
+                    return;
                 }
-            } catch (\JsonException|\RuntimeException $exception) {
-                $lastException = $exception;
+
                 $this->logger->warning(sprintf(
                     'ImmoScout24 response could not be parsed (attempt %d/%d): %s',
                     $attempt,
-                    self::MAX_RETRIES,
+                    $maxAttempts,
                     $exception->getMessage(),
                 ));
+            },
+            failureMessage: sprintf('Could not fetch ImmoScout24 page %s.', $url),
+        );
 
-                if ($attempt < self::MAX_RETRIES) {
-                    sleep(5 * $attempt);
-                }
-            }
+        if (!$result instanceof ImmobilienScout24ListingsResult) {
+            throw new \RuntimeException(sprintf('Could not fetch ImmoScout24 page %s.', $url));
         }
 
-        throw new \RuntimeException(sprintf('Could not fetch ImmoScout24 page %s.', $url), 0, $lastException);
+        return $result;
     }
 
     private function importHit(array $hit, ListingType $type): void
@@ -497,7 +493,7 @@ class ImmobilienScout24Scraper
                         count($urls),
                         $listing->getId(),
                     ));
-                    $this->sleep(0.5, 1.5);
+                    $this->retryPolicy()->pause(0.5, 1.5);
                 } catch (GuzzleException $exception) {
                     $this->logger->error('ImmoScout24 image download failed: '.$exception->getMessage());
                     continue;
@@ -621,22 +617,22 @@ class ImmobilienScout24Scraper
         return in_array($extension, ['jpg', 'jpeg', 'png', 'webp', 'gif'], true) ? $extension : 'jpg';
     }
 
-    private function sleep(float $minSeconds, float $maxSeconds): void
+    private function retryPolicy(): RetryPolicy
     {
-        $minMicroseconds = (int) ($minSeconds * 1_000_000);
-        $maxMicroseconds = (int) ($maxSeconds * 1_000_000);
-
-        usleep($maxMicroseconds > $minMicroseconds
-            ? random_int($minMicroseconds, $maxMicroseconds)
-            : $minMicroseconds);
+        return $this->retryPolicy ??= $this->createRetryPolicy();
     }
 
-    private function getClient(): Client
+    protected function createRetryPolicy(): RetryPolicy
+    {
+        return new RetryPolicy(3);
+    }
+
+    protected function getClient(): Client
     {
         return $this->client ??= $this->createClient();
     }
 
-    private function createClient(): Client
+    protected function createClient(): Client
     {
         return new Client([
             'allow_redirects' => [

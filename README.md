@@ -50,6 +50,10 @@ bin/console app:proxies:refresh [--skip-fetch] [--skip-check] [--skip-verify]
 - **Images** try the direct connection (tier 0) only while the direct cooldown is clear. Direct failures (including HTTP 403) set a fixed 1-hour cooldown in `proxy_state` on the synthetic row `proxy_url = 'direct'`, `source = 'direct'`, `tier = 'free'`. After that, up to `MAX_IMAGE_PROXY_ATTEMPTS` (3) distinct free proxies are tried via the selector, recording `willhaben_image` attempts. If all options are exhausted, that single image is logged and skipped.
 - **Premium (tier 2) routing** is the last tier for both flows: search tries free proxies then one premium attempt; images try direct, then free proxies, then one premium attempt. Premium rows are never used to update `proxy_state` (there is no health state for them).
 
+### ImmoScout24 retry helper
+
+ImmoScout24 search and image requests use the shared `App\Proxy\RetryPolicy` helper (`src/Proxy/RetryPolicy.php`) for their retry/backoff and inter-request delays. 403/429 responses wait longer (`30s * attempt`) than other failures (`5s * attempt`), up to 3 attempts; sleep and randomness are injectable for tests. ImmoScout24 remains direct-only and does not use the proxy pool.
+
 ## Premium tier and budget guard
 
 Premium routing is **disabled by default**. Enable it globally with `PREMIUM_PROXY_ENABLED=1` (read through `%env(bool:PREMIUM_PROXY_ENABLED)%`, default `0` in `config/services.yaml`; set it in `.env.local` or the deployment environment). The kill switch is checked before any `premium_proxy` / `premium_usage` query, so disabling premium causes no premium DB lookups and no premium requests. `PREMIUM_PROXY_KEY` is only needed once a premium proxy is actually used/added (the `SecretBox` dependency is lazy).
