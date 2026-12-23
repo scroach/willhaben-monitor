@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Repository;
 
 use App\Entity\ProxyAttempt;
+use App\Enum\ProxyOutcome;
+use App\Enum\ProxyTarget;
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
 use Doctrine\Persistence\ManagerRegistry;
 
@@ -39,5 +41,34 @@ class ProxyAttemptRepository extends ServiceEntityRepository
         if ($flush) {
             $this->getEntityManager()->flush();
         }
+    }
+
+    /**
+     * Bytes from the most recent successful attempts for the given target group.
+     *
+     * @param ProxyTarget[] $targets
+     *
+     * @return int[]
+     */
+    public function findRecentSuccessfulBytes(array $targets, int $limit = 20): array
+    {
+        if ($targets === [] || $limit <= 0) {
+            return [];
+        }
+
+        $rows = $this->createQueryBuilder('a')
+            ->select('a.bytes')
+            ->where('a.target IN (:targets)')
+            ->andWhere('a.outcome = :outcome')
+            ->andWhere('a.bytes IS NOT NULL')
+            ->setParameter('targets', array_map(static fn (ProxyTarget $target): string => $target->value, $targets))
+            ->setParameter('outcome', ProxyOutcome::SUCCESS)
+            ->orderBy('a.createdAt', 'DESC')
+            ->addOrderBy('a.id', 'DESC')
+            ->setMaxResults($limit)
+            ->getQuery()
+            ->getSingleColumnResult();
+
+        return array_map('intval', $rows);
     }
 }

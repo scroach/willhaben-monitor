@@ -48,7 +48,29 @@ bin/console app:proxies:refresh [--skip-fetch] [--skip-check] [--skip-verify]
 
 - **Search** uses `ProxySelector` over eligible free rows in `proxy_state` (tier `free`) and is bounded by `RetryBudget` (defaults: 5 attempts, 60 seconds). Every outcome is classified by `ProxyOutcomeClassifier`, applied to proxy health via `ProxyStateUpdater`, and persisted as a `proxy_attempt` row with target `willhaben_search`. Search **never** falls back to a direct connection.
 - **Images** try the direct connection (tier 0) only while the direct cooldown is clear. Direct failures (including HTTP 403) set a fixed 1-hour cooldown in `proxy_state` on the synthetic row `proxy_url = 'direct'`, `source = 'direct'`, `tier = 'free'`. After that, up to `MAX_IMAGE_PROXY_ATTEMPTS` (3) distinct free proxies are tried via the selector, recording `willhaben_image` attempts. If all options are exhausted, that single image is logged and skipped.
-- **Premium (tier 2) routing** for search and images is not implemented yet; Phase 5 hooks (`tryPremiumSearchProxy` / `tryPremiumImageProxy`) currently return no result.
+- **Premium (tier 2) routing** is the last tier for both flows: search tries free proxies then one premium attempt; images try direct, then free proxies, then one premium attempt. Premium rows are never used to update `proxy_state` (there is no health state for them).
+
+## Premium tier and budget guard
+
+Premium routing is **disabled by default**. Enable it globally with `PREMIUM_PROXY_ENABLED=1` (read through `%env(bool:PREMIUM_PROXY_ENABLED)%`, default `0` in `config/services.yaml`; set it in `.env.local` or the deployment environment). The kill switch is checked before any `premium_proxy` / `premium_usage` query, so disabling premium causes no premium DB lookups and no premium requests. `PREMIUM_PROXY_KEY` is only needed once a premium proxy is actually used/added (the `SecretBox` dependency is lazy).
+
+- **Monthly budget**: hard cap **0.45 GB decimal = 450,000,000 bytes**; warning logged at 80% = **360,000,000 bytes**. Month-to-date usage is summed from `premium_usage` for the calendar month in **Europe/Vienna**. Search reservations get **60%** (270,000,000 bytes) and image traffic **40%** (180,000,000 bytes; `direct_image` is grouped with images). `PremiumBudget` owns the pure cap/share math; `PremiumBudgetGuard` aggregates DB usage and per-call estimates.
+- **Estimates**: median of the last 20 successful `proxy_attempt.bytes` for the same target group (search or image), falling back to **300,000 bytes** for search and **500,000 bytes** for images when there is no history. If the estimate would exceed the remaining total or share reservation, premium is skipped. Before a premium image body downloads, `Content-Length` is checked against remaining image share; an oversized image aborts before saving (when no `Content-Length` is sent, the estimate is used).
+- **Byte accounting**: each premium attempt (success or failure) records `proxy_attempt` with `proxyHost` = the premium `host:port` and a `premium_usage` row with the bytes reported by Guzzle transfer stats (`on_stats` handler `size_download` + request body bytes). Free attempts also record transfer-stat bytes on `proxy_attempt.bytes`.
+- **Credentials**: premium proxies live in `premium_proxy` with the full URL encrypted by `SecretBox`; decryption happens only while building the Guzzle `proxy` option for one request. Logs/errors carry only `host:port` and sanitized messages.
+
+Add/manage premium rows with the CLI until the Phase 6 dashboard form exists:
+
+```bash
+# Add/update one premium proxy (URL is encrypted at rest; note the URL argument may
+# appear in shell history/process listings, so prefer DB/secrets tooling in production)
+bin/console app:proxies:premium:add 'http://user:pass@premium.example.com:8080' [--label=...] [--disabled]
+
+# Read-only budget/proxy report (no network)
+bin/console app:proxies:premium:status
+```
+
+The `add` command derives `host_port` from the URL unless `--host-port host:port` is given and upserts by `host_port`. Premium selection is random among enabled rows; session stickiness across search pages is a follow-up.
 
 ## Data model
 

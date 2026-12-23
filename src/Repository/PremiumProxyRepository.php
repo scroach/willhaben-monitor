@@ -40,4 +40,12 @@ class PremiumProxyRepository extends ServiceEntityRepository
             $this->getEntityManager()->flush();
         }
     }
+
+    /**
+     * @return PremiumProxy[]
+     */
+    public function findEnabled(): array
+    {
+        return $this->findBy(['enabled' => true], ['id' => 'ASC']);
+    }
 }

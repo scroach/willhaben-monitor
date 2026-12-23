@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Tests;
 
 use App\Entity\Listing;
+use App\Entity\PremiumProxy;
+use App\Entity\PremiumUsage;
 use App\Entity\ProxyAttempt;
 use App\Entity\ProxyState;
 use App\Enum\ProxyHealth;
@@ -13,20 +15,30 @@ use App\Enum\ProxyTarget;
 use App\Enum\ProxyTier;
 use App\Kernel;
 use App\Proxy\CooldownCalculator;
+use App\Proxy\PremiumBudget;
+use App\Proxy\PremiumBudgetGuard;
+use App\Proxy\PremiumProxySelector;
 use App\Proxy\ProxyOutcomeClassifier;
 use App\Proxy\ProxySelector;
 use App\Proxy\ProxyStateUpdater;
+use App\Repository\PremiumProxyRepository;
+use App\Repository\PremiumUsageRepository;
 use App\Repository\ProxyAttemptRepository;
 use App\Repository\ProxyStateRepository;
+use App\Service\SecretBox;
+use App\Tests\Proxy\CapturingLogger;
 use App\Tests\Proxy\FixedClock;
 use App\Tests\Proxy\FixedRandomSource;
 use App\WillhabenScraper;
 use Doctrine\ORM\EntityManagerInterface;
 use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\TransferStats;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Filesystem\Filesystem;
@@ -294,8 +306,474 @@ final class WillhabenScraperTest extends TestCase
         $this->assertFileDoesNotExist($this->projectDir.'/public/willhaben_images/unavailable.jpg');
     }
 
+    private const PREMIUM_KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+
+    public function testSearchUsesPremiumOnceAfterFreeExhaustionAndRecordsBytes(): void
+    {
+        $freeStates = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $freeStates[] = $this->proxyState('203.0.113.'.$i.':8080');
+        }
+        $directState = null;
+        $attempts = [];
+        $history = [];
+        $html = $this->searchHtml();
+
+        $responses = array_fill(0, 5, new Response(403, [], 'IP address is blocked'));
+        $responses[] = new Response(200, [], $html);
+        $this->mockClient($responses, $history, 4321);
+
+        $box = new SecretBox(self::PREMIUM_KEY);
+        $plainUrl = 'http://user:sup3rsecret@premium.example.com:8080';
+        $proxy = (new PremiumProxy())
+            ->setHostPort('premium.example.com:8080')
+            ->setEncryptedUrl($box->encrypt($plainUrl))
+            ->setEnabled(true);
+        $selector = new PremiumProxySelector(
+            $this->premiumProxyRepository([$proxy]),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+
+        $attemptRepo = $this->attemptRepository($attempts);
+        $savedUsages = new \ArrayObject();
+        $usageRepo = $this->usageRepository([], $savedUsages);
+        $logger = new CapturingLogger();
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $usageRepo,
+            $attemptRepo,
+            new FixedClock($this->now),
+            $logger,
+        );
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            $this->lastClient,
+            null,
+            $selector,
+            $guard,
+            $logger,
+        );
+
+        $result = $scraper->doSearchRequest(self::SEARCH_URL, 1);
+
+        $this->assertSame(1, $result->getCurrentPage());
+        $this->assertCount(6, $history);
+        $this->assertSame($plainUrl, $history[5]['options']['proxy']);
+        $this->assertCount(6, $attempts);
+        foreach ($attempts as $attempt) {
+            $this->assertSame(4321, $attempt->getBytes());
+        }
+        $lastAttempt = $attempts[5];
+        $this->assertSame('premium.example.com:8080', $lastAttempt->getProxyHost());
+        $this->assertSame(ProxyTarget::WILLHABEN_SEARCH, $lastAttempt->getTarget());
+        $this->assertSame(ProxyOutcome::SUCCESS, $lastAttempt->getOutcome());
+
+        $this->assertCount(1, $savedUsages);
+        $usage = $savedUsages[0];
+        $this->assertSame(ProxyTarget::WILLHABEN_SEARCH, $usage->getTarget());
+        $this->assertSame(4321, $usage->getBytes());
+        $this->assertSame('premium.example.com:8080', $usage->getProxyHost());
+        $this->assertFalse($logger->contains('sup3rsecret'));
+        $this->assertFalse($logger->contains($plainUrl));
+    }
+
+    public function testSearchSkipsPremiumWhenBudgetRefused(): void
+    {
+        $freeStates = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $freeStates[] = $this->proxyState('203.0.113.'.$i.':8080');
+        }
+        $directState = null;
+        $attempts = [];
+        $history = [];
+        $this->mockClient(array_fill(0, 5, new Response(403, [], 'blocked')), $history);
+
+        $box = new SecretBox(self::PREMIUM_KEY);
+        $proxy = (new PremiumProxy())
+            ->setHostPort('premium.example.com:8080')
+            ->setEncryptedUrl($box->encrypt('http://user:secret@premium.example.com:8080'))
+            ->setEnabled(true);
+        $selector = new PremiumProxySelector(
+            $this->premiumProxyRepository([$proxy]),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+
+        $attemptRepo = $this->attemptRepository($attempts);
+        $savedUsages = new \ArrayObject();
+        $usageRepo = $this->usageRepository([ProxyTarget::WILLHABEN_SEARCH->value => 270_000_000], $savedUsages);
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $usageRepo,
+            $attemptRepo,
+            new FixedClock($this->now),
+            new CapturingLogger(),
+        );
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            $this->lastClient,
+            null,
+            $selector,
+            $guard,
+        );
+
+        try {
+            $scraper->doSearchRequest(self::SEARCH_URL, 1);
+            $this->fail('Expected RuntimeException after free attempts were exhausted.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringContainsString('after 5 proxy attempts', $exception->getMessage());
+        }
+
+        $this->assertCount(5, $history);
+        $this->assertCount(5, $attempts);
+        $this->assertCount(0, $savedUsages);
+        foreach ($history as $transaction) {
+            $this->assertStringNotContainsString('premium.example.com', (string) $transaction['options']['proxy']);
+        }
+    }
+
+    public function testPremiumKillSwitchSkipsWithoutProxyOrBudgetQueries(): void
+    {
+        $freeStates = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $freeStates[] = $this->proxyState('203.0.113.'.$i.':8080');
+        }
+        $directState = null;
+        $attempts = [];
+        $history = [];
+        $this->mockClient(array_fill(0, 5, new Response(403, [], 'blocked')), $history);
+
+        $proxyRepository = $this->createMock(PremiumProxyRepository::class);
+        $proxyRepository->expects($this->never())->method('findEnabled');
+        $usageRepository = $this->createMock(PremiumUsageRepository::class);
+        $usageRepository->expects($this->never())->method('sumBytesByTargetSince');
+        $usageRepository->expects($this->never())->method('save');
+
+        $selector = new PremiumProxySelector(
+            $proxyRepository,
+            new SecretBox(self::PREMIUM_KEY),
+            new FixedRandomSource([0.0]),
+            false,
+        );
+        $attemptRepo = $this->attemptRepository($attempts);
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $usageRepository,
+            $attemptRepo,
+            new FixedClock($this->now),
+            new CapturingLogger(),
+        );
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            $this->lastClient,
+            null,
+            $selector,
+            $guard,
+        );
+
+        $this->expectException(\RuntimeException::class);
+        try {
+            $scraper->doSearchRequest(self::SEARCH_URL, 1);
+        } finally {
+            $this->assertCount(5, $history);
+            $this->assertCount(5, $attempts);
+        }
+    }
+
+    public function testDecryptedPremiumUrlNeverLeaksIntoExceptionOrLogs(): void
+    {
+        $freeStates = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $freeStates[] = $this->proxyState('203.0.113.'.$i.':8080');
+        }
+        $directState = null;
+        $attempts = [];
+        $history = [];
+        $plainUrl = 'http://user:sup3rsecret@premium.example.com:8080';
+        $responses = array_fill(0, 5, new Response(403, [], 'blocked'));
+        $responses[] = new ConnectException(
+            'Failed to connect using proxy '.$plainUrl,
+            new Request('GET', self::SEARCH_URL),
+        );
+        $this->mockClient($responses, $history);
+
+        $box = new SecretBox(self::PREMIUM_KEY);
+        $proxy = (new PremiumProxy())
+            ->setHostPort('premium.example.com:8080')
+            ->setEncryptedUrl($box->encrypt($plainUrl))
+            ->setEnabled(true);
+        $selector = new PremiumProxySelector(
+            $this->premiumProxyRepository([$proxy]),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+        $attemptRepo = $this->attemptRepository($attempts);
+        $savedUsages = new \ArrayObject();
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $this->usageRepository([], $savedUsages),
+            $attemptRepo,
+            new FixedClock($this->now),
+            new CapturingLogger(),
+        );
+        $logger = new CapturingLogger();
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            $this->lastClient,
+            null,
+            $selector,
+            $guard,
+            $logger,
+        );
+
+        try {
+            $scraper->doSearchRequest(self::SEARCH_URL, 1);
+            $this->fail('Expected RuntimeException when the premium request also fails.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringNotContainsString('sup3rsecret', $exception->getMessage());
+            $this->assertStringNotContainsString($plainUrl, $exception->getMessage());
+        }
+
+        $this->assertFalse($logger->contains('sup3rsecret'));
+        $this->assertFalse($logger->contains($plainUrl));
+        $this->assertCount(1, $savedUsages);
+
+        $debugFiles = glob($this->projectDir.'/var/debug/request_*.log') ?: [];
+        foreach ($debugFiles as $debugFile) {
+            $content = (string) file_get_contents($debugFile);
+            $this->assertStringNotContainsString('sup3rsecret', $content);
+            $this->assertStringNotContainsString($plainUrl, $content);
+        }
+    }
+
+    public function testImageFallsBackToPremiumAfterFreeExhaustionAndRecordsUsage(): void
+    {
+        $directState = $this->directState()
+            ->setState(ProxyHealth::COOLING)
+            ->setCooldownUntil($this->now->modify('+600 seconds'));
+        $freeStates = [
+            $this->proxyState('203.0.113.1:8080'),
+            $this->proxyState('203.0.113.2:8080'),
+            $this->proxyState('203.0.113.3:8080'),
+        ];
+        $attempts = [];
+        $history = [];
+        $imageBody = "\xFF\xD8\xFF\xE0premium-jpeg";
+
+        $responses = array_fill(0, 3, new Response(403, [], 'blocked'));
+        $responses[] = new Response(200, ['Content-Type' => 'image/jpeg'], $imageBody);
+        $this->mockClient($responses, $history);
+
+        $box = new SecretBox(self::PREMIUM_KEY);
+        $plainUrl = 'http://user:sup3rsecret@premium.example.com:8080';
+        $proxy = (new PremiumProxy())
+            ->setHostPort('premium.example.com:8080')
+            ->setEncryptedUrl($box->encrypt($plainUrl))
+            ->setEnabled(true);
+        $selector = new PremiumProxySelector(
+            $this->premiumProxyRepository([$proxy]),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+        $attemptRepo = $this->attemptRepository($attempts);
+        $savedUsages = new \ArrayObject();
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $this->usageRepository([], $savedUsages),
+            $attemptRepo,
+            new FixedClock($this->now),
+            new CapturingLogger(),
+        );
+        $logger = new CapturingLogger();
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            null,
+            $this->lastStack,
+            $selector,
+            $guard,
+            $logger,
+        );
+
+        $scraper->fetchImage($this->listingWithImage('premium.jpg'));
+
+        $this->assertFileExists($this->projectDir.'/public/willhaben_images/premium.jpg');
+        $this->assertCount(4, $history);
+        $this->assertSame($plainUrl, $history[3]['options']['proxy']);
+        $this->assertCount(4, $attempts);
+        $lastAttempt = $attempts[3];
+        $this->assertSame('premium.example.com:8080', $lastAttempt->getProxyHost());
+        $this->assertSame(ProxyTarget::WILLHABEN_IMAGE, $lastAttempt->getTarget());
+        $this->assertSame(ProxyOutcome::SUCCESS, $lastAttempt->getOutcome());
+        $this->assertSame(strlen($imageBody), $lastAttempt->getBytes());
+
+        $this->assertCount(1, $savedUsages);
+        $usage = $savedUsages[0];
+        $this->assertSame(ProxyTarget::WILLHABEN_IMAGE, $usage->getTarget());
+        $this->assertSame(strlen($imageBody), $usage->getBytes());
+        $this->assertSame('premium.example.com:8080', $usage->getProxyHost());
+        $this->assertFalse($logger->contains('sup3rsecret'));
+    }
+
+    public function testImageSkipsPremiumWhenImageShareIsExhausted(): void
+    {
+        $directState = $this->directState()
+            ->setState(ProxyHealth::COOLING)
+            ->setCooldownUntil($this->now->modify('+600 seconds'));
+        $freeStates = [
+            $this->proxyState('203.0.113.1:8080'),
+            $this->proxyState('203.0.113.2:8080'),
+            $this->proxyState('203.0.113.3:8080'),
+        ];
+        $attempts = [];
+        $history = [];
+        $this->mockClient(array_fill(0, 3, new Response(403, [], 'blocked')), $history);
+
+        $box = new SecretBox(self::PREMIUM_KEY);
+        $proxy = (new PremiumProxy())
+            ->setHostPort('premium.example.com:8080')
+            ->setEncryptedUrl($box->encrypt('http://user:secret@premium.example.com:8080'))
+            ->setEnabled(true);
+        $selector = new PremiumProxySelector(
+            $this->premiumProxyRepository([$proxy]),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+        $attemptRepo = $this->attemptRepository($attempts);
+        $savedUsages = new \ArrayObject();
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $this->usageRepository([ProxyTarget::WILLHABEN_IMAGE->value => 180_000_000], $savedUsages),
+            $attemptRepo,
+            new FixedClock($this->now),
+            new CapturingLogger(),
+        );
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            null,
+            $this->lastStack,
+            $selector,
+            $guard,
+        );
+
+        $scraper->fetchImage($this->listingWithImage('over-share.jpg'));
+
+        $this->assertCount(3, $history);
+        $this->assertCount(3, $attempts);
+        $this->assertCount(0, $savedUsages);
+        $this->assertFileDoesNotExist($this->projectDir.'/public/willhaben_images/over-share.jpg');
+    }
+
+    public function testImageContentLengthOverRemainingShareAbortsBeforeSaving(): void
+    {
+        $directState = $this->directState()
+            ->setState(ProxyHealth::COOLING)
+            ->setCooldownUntil($this->now->modify('+600 seconds'));
+        $freeStates = [
+            $this->proxyState('203.0.113.1:8080'),
+            $this->proxyState('203.0.113.2:8080'),
+            $this->proxyState('203.0.113.3:8080'),
+        ];
+        $attempts = [];
+        $history = [];
+        $responses = array_fill(0, 3, new Response(403, [], 'blocked'));
+        $responses[] = new Response(
+            200,
+            ['Content-Type' => 'image/jpeg', 'Content-Length' => '500000'],
+            'tiny',
+        );
+        $this->mockClient($responses, $history);
+
+        $box = new SecretBox(self::PREMIUM_KEY);
+        $proxy = (new PremiumProxy())
+            ->setHostPort('premium.example.com:8080')
+            ->setEncryptedUrl($box->encrypt('http://user:secret@premium.example.com:8080'))
+            ->setEnabled(true);
+        $selector = new PremiumProxySelector(
+            $this->premiumProxyRepository([$proxy]),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+        // Image share is 40% of 1_000_000 = 400_000; recent estimate 100_000 fits,
+        // but the response Content-Length of 500_000 must abort the download.
+        $attemptRepo = $this->attemptRepository($attempts, [100_000]);
+        $savedUsages = new \ArrayObject();
+        $guard = new PremiumBudgetGuard(
+            new PremiumBudget(1_000_000, 0.8, 0.6, 0.4),
+            $this->usageRepository([], $savedUsages),
+            $attemptRepo,
+            new FixedClock($this->now),
+            new CapturingLogger(),
+        );
+
+        $scraper = $this->createScraper(
+            $this->stateRepository($freeStates, $directState),
+            $attemptRepo,
+            null,
+            $this->lastStack,
+            $selector,
+            $guard,
+        );
+
+        $scraper->fetchImage($this->listingWithImage('too-large.jpg'));
+
+        $this->assertCount(4, $history);
+        $this->assertCount(4, $attempts);
+        $this->assertSame(ProxyOutcome::TARGET_ERROR, $attempts[3]->getOutcome());
+        $this->assertSame(ProxyTarget::WILLHABEN_IMAGE, $attempts[3]->getTarget());
+        $this->assertCount(1, $savedUsages);
+        $this->assertSame(ProxyTarget::WILLHABEN_IMAGE, $savedUsages[0]->getTarget());
+        $this->assertFileDoesNotExist($this->projectDir.'/public/willhaben_images/too-large.jpg');
+    }
+
+    /**
+     * @param PremiumProxy[] $proxies
+     */
+    private function premiumProxyRepository(array $proxies): PremiumProxyRepository
+    {
+        $repository = $this->createStub(PremiumProxyRepository::class);
+        $repository->method('findEnabled')->willReturn($proxies);
+
+        return $repository;
+    }
+
+    /**
+     * @param array<string, int> $usageByTarget
+     */
+    private function usageRepository(array $usageByTarget, \ArrayObject $saved): PremiumUsageRepository
+    {
+        $repository = $this->createStub(PremiumUsageRepository::class);
+        $repository->method('sumBytesByTargetSince')->willReturn($usageByTarget);
+        $repository->method('save')->willReturnCallback(
+            static function (PremiumUsage $usage, bool $flush = false) use ($saved): void {
+                $saved->append($usage);
+            },
+        );
+
+        return $repository;
+    }
+
     private ?MockHandler $lastMock = null;
     private ?HandlerStack $lastStack = null;
+    private ?Client $lastClient = null;
 
     /**
      * @param ProxyState[] $freeStates
@@ -327,7 +805,7 @@ final class WillhabenScraperTest extends TestCase
     /**
      * @param ProxyAttempt[] $attempts
      */
-    private function attemptRepository(array &$attempts): ProxyAttemptRepository
+    private function attemptRepository(array &$attempts, array $recentBytes = []): ProxyAttemptRepository
     {
         $repository = $this->createStub(ProxyAttemptRepository::class);
         $repository->method('save')->willReturnCallback(
@@ -335,23 +813,44 @@ final class WillhabenScraperTest extends TestCase
                 $attempts[] = $attempt;
             },
         );
+        $repository->method('findRecentSuccessfulBytes')->willReturn($recentBytes);
 
         return $repository;
     }
 
     /**
-     * @param Response[] $responses
      * @param array<int, array<string, mixed>> $history
      */
-    private function mockClient(array $responses, array &$history): Client
+    private function mockClient(array $responses, array &$history, ?int $forcedSizeDownload = null): Client
     {
         $mock = new MockHandler($responses);
         $this->lastMock = $mock;
         $stack = HandlerStack::create($mock);
         $stack->push(Middleware::history($history));
-        $this->lastStack = $stack;
+        if ($forcedSizeDownload !== null) {
+            $stack->push(static function (callable $handler) use ($forcedSizeDownload): callable {
+                return static function ($request, array $options) use ($handler, $forcedSizeDownload) {
+                    $inner = $options['on_stats'] ?? null;
+                    $options['on_stats'] = static function (TransferStats $stats) use ($inner, $forcedSizeDownload): void {
+                        if ($inner !== null) {
+                            $inner(new TransferStats(
+                                $stats->getRequest(),
+                                $stats->getResponse(),
+                                $stats->getTransferTime(),
+                                $stats->getHandlerErrorData(),
+                                ['size_download' => $forcedSizeDownload, 'size_upload' => 0],
+                            ));
+                        }
+                    };
 
-        return new Client(['handler' => $stack]);
+                    return $handler($request, $options);
+                };
+            });
+        }
+        $this->lastStack = $stack;
+        $this->lastClient = new Client(['handler' => $stack]);
+
+        return $this->lastClient;
     }
 
     private function createScraper(
@@ -359,7 +858,24 @@ final class WillhabenScraperTest extends TestCase
         ProxyAttemptRepository $attempts,
         ?Client $searchClient,
         ?HandlerStack $imageStack,
+        ?PremiumProxySelector $premiumSelector = null,
+        ?PremiumBudgetGuard $premiumGuard = null,
+        ?LoggerInterface $logger = null,
     ): WillhabenScraper {
+        $premiumSelector ??= new PremiumProxySelector(
+            $this->createStub(PremiumProxyRepository::class),
+            new SecretBox(base64_encode(str_repeat("\0", 32))),
+            new FixedRandomSource([0.5]),
+            false,
+        );
+        $premiumGuard ??= new PremiumBudgetGuard(
+            new PremiumBudget(),
+            $this->createStub(PremiumUsageRepository::class),
+            $attempts,
+            new FixedClock($this->now),
+            $this->createStub(LoggerInterface::class),
+        );
+
         $scraper = new class(
             $this->createStub(EntityManagerInterface::class),
             new ProxySelector(new FixedRandomSource([0.5])),
@@ -368,9 +884,11 @@ final class WillhabenScraperTest extends TestCase
             $states,
             $attempts,
             $this->createStub(MessageBusInterface::class),
-            $this->createStub(LoggerInterface::class),
+            $logger ?? $this->createStub(LoggerInterface::class),
             new FixedClock($this->now),
             new FixedRandomSource([0.5]),
+            $premiumSelector,
+            $premiumGuard,
             $this->kernel(),
         ) extends WillhabenScraper {
             public ?Client $searchClient = null;

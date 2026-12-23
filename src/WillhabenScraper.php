@@ -16,6 +16,9 @@ use App\Enum\ProxyTarget;
 use App\Enum\ProxyTier;
 use App\Message\DownloadImagesMessage;
 use App\Proxy\Clock;
+use App\Proxy\PremiumBudgetGuard;
+use App\Proxy\PremiumImageTooLargeException;
+use App\Proxy\PremiumProxySelector;
 use App\Proxy\ProxyOutcomeClassifier;
 use App\Proxy\ProxySelector;
 use App\Proxy\ProxyStateUpdater;
@@ -28,6 +31,8 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Cookie\CookieJar;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\ResponseException;
+use GuzzleHttp\TransferStats;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Messenger\MessageBusInterface;
@@ -52,6 +57,8 @@ class WillhabenScraper
         private readonly LoggerInterface $logger,
         private readonly Clock $clock,
         private readonly RandomSource $random,
+        private readonly PremiumProxySelector $premiumSelector,
+        private readonly PremiumBudgetGuard $premiumBudget,
         Kernel $kernel,
     ) {
         $this->debugDir = $kernel->getProjectDir().'/var/debug/';
@@ -131,6 +138,11 @@ class WillhabenScraper
 
             if ($selected === []) {
                 if ($attempts === 0) {
+                    $premiumResult = $this->tryPremiumSearchProxy($url, $currentPage);
+                    if ($premiumResult !== null) {
+                        return $premiumResult;
+                    }
+
                     throw new \RuntimeException(
                         'No eligible free proxy is available for willhaben search. Run `bin/console app:proxies:refresh` to populate the proxy pool.',
                     );
@@ -150,23 +162,21 @@ class WillhabenScraper
             $status = null;
             $body = null;
             $error = null;
+            $statsBytes = null;
 
             try {
                 // https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote?0%5BareaId%5D=6&1%5BNO_OF_ROOMS_BUCKET%5D=4X4&2%5BNO_OF_ROOMS_BUCKET%5D=5X5&3%5BNO_OF_ROOMS_BUCKET%5D=6X9&4%5BESTATE_SIZE%2FLIVING_AREA_FROM%5D=95&5%5Brows%5D=200&6%5Bpage%5D=1
                 // https://www.willhaben.at/iad/immobilien/haus-kaufen/haus-angebote?0%5BareaId%5D=6&1%5BNO_OF_ROOMS_BUCKET%5D=4X4&2%5BNO_OF_ROOMS_BUCKET%5D=5X5&3%5BNO_OF_ROOMS_BUCKET%5D=6X9&4%5BESTATE_SIZE/LIVING_AREA_FROM%5D=95&5%5Brows%5D=200&6%5Bpage%5D=1&sfId=60919f25-e533-4c18-80d9-6fcea1d01901&rows=30&isNavigation=true&areaId=6&page=1
-                $params = [
-                    'areaId' => 6,
-                    'rows' => 200,
-                    'page' => $currentPage,
-                ];
-
-                $query = \GuzzleHttp\Psr7\Query::build($params);
+                $query = $this->searchQuery($currentPage);
 
                 $response = $client->get($url, [
                     'proxy' => $this->proxyOption($proxyHost),
                     'query' => $query,
                     'headers' => ['Accept-Encoding' => 'gzip'],
                     'http_errors' => false,
+                    'on_stats' => function (TransferStats $stats) use (&$statsBytes): void {
+                        $statsBytes = $this->bytesTransferred($stats);
+                    },
                 ]);
 
                 $status = $response->getStatusCode();
@@ -192,7 +202,7 @@ class WillhabenScraper
                 ProxyTarget::WILLHABEN_SEARCH,
                 $outcome,
                 $latencyMs,
-                $body !== null ? strlen($body) : null,
+                $statsBytes ?? ($body !== null ? strlen($body) : null),
                 $now,
             );
             $this->stateUpdater->apply($state, $outcome, $now, (float) $latencyMs);
@@ -223,11 +233,102 @@ class WillhabenScraper
     }
 
     /**
-     * Phase 5 hook: premium (tier 2) search routing is not implemented yet.
+     * One last-tier premium attempt after the free pool is exhausted. Never
+     * updates ProxyState: premium rows have no health fields and stay outside
+     * the free cooldown pool. Session stickiness across pages is a follow-up.
      */
     protected function tryPremiumSearchProxy(string $url, int $currentPage): ?ListingsResult
     {
+        if (!$this->premiumSelector->isEnabled()) {
+            return null;
+        }
+
+        $proxy = $this->premiumSelector->select();
+        if ($proxy === null) {
+            return null;
+        }
+
+        $now = $this->clock->now();
+        if (!$this->premiumBudget->canSpend(ProxyTarget::WILLHABEN_SEARCH)) {
+            return null;
+        }
+
+        $hostPort = (string) $proxy->getHostPort();
+        try {
+            $proxyOption = $this->premiumSelector->buildProxyOption($proxy);
+        } catch (\RuntimeException) {
+            $this->logger->error('Premium search proxy credentials could not be decrypted for '.$hostPort);
+
+            return null;
+        }
+
+        $client = $this->createSearchClient();
+        $started = hrtime(true);
+        $status = null;
+        $body = null;
+        $error = null;
+        $statsBytes = null;
+
+        try {
+            $response = $client->get($url, [
+                'proxy' => $proxyOption,
+                'query' => $this->searchQuery($currentPage),
+                'headers' => ['Accept-Encoding' => 'gzip'],
+                'http_errors' => false,
+                'on_stats' => function (TransferStats $stats) use (&$statsBytes): void {
+                    $statsBytes = $this->bytesTransferred($stats);
+                },
+            ]);
+
+            $status = $response->getStatusCode();
+            $body = (string) $response->getBody();
+            $this->debugLog($now->getTimestamp(), $body, 'Premium response');
+        } catch (GuzzleException $exception) {
+            $error = $this->sanitizePremiumError($exception, $proxyOption);
+            $this->logger->warning('Premium proxy '.$hostPort.' search request failed: '.$error);
+            $this->debugLog($now->getTimestamp(), $error, 'Premium request failed');
+        }
+
+        $result = null;
+        $outcome = $this->classifier->classify($status, $error, $body, ProxyTarget::WILLHABEN_SEARCH);
+        if ($outcome === ProxyOutcome::SUCCESS) {
+            $result = $this->parseSearchResult($body ?? '');
+            if ($result === null) {
+                $outcome = ProxyOutcome::TARGET_ERROR;
+            }
+        }
+
+        $latencyMs = $this->elapsedMs($started);
+        $bytes = $statsBytes ?? ($body !== null ? strlen($body) : null);
+        $this->recordProxyAttempt(
+            $hostPort,
+            ProxyTarget::WILLHABEN_SEARCH,
+            $outcome,
+            $latencyMs,
+            $bytes,
+            $now,
+        );
+        $this->premiumBudget->recordUsage(ProxyTarget::WILLHABEN_SEARCH, (int) ($bytes ?? 0), $hostPort, $now);
+        $this->entityManager->flush();
+
+        if ($result !== null) {
+            $this->logger->info('using premium proxy: '.$hostPort);
+
+            return $result;
+        }
+
+        $this->logger->warning('premium proxy: '.$hostPort.' failed with outcome '.$outcome->value);
+
         return null;
+    }
+
+    private function searchQuery(int $currentPage): string
+    {
+        return \GuzzleHttp\Psr7\Query::build([
+            'areaId' => 6,
+            'rows' => 200,
+            'page' => $currentPage,
+        ]);
     }
 
     private function parseSearchResult(string $body): ?ListingsResult
@@ -328,9 +429,19 @@ class WillhabenScraper
                     $started = hrtime(true);
                     $status = null;
                     $body = null;
+                    $statsBytes = null;
 
                     try {
-                        $this->downloadImage($this->setupClient(['proxy' => $this->proxyOption($proxyHost)]), $remoteUrl, $localPath);
+                        $this->downloadImage(
+                            $this->setupClient(['proxy' => $this->proxyOption($proxyHost)]),
+                            $remoteUrl,
+                            $localPath,
+                            [
+                                'on_stats' => function (TransferStats $stats) use (&$statsBytes): void {
+                                    $statsBytes = $this->bytesTransferred($stats);
+                                },
+                            ],
+                        );
                         $downloaded = true;
                         $outcome = ProxyOutcome::SUCCESS;
                         $this->logger->info('Downloaded image '.$imageUrl.' via proxy '.$proxyHost);
@@ -350,7 +461,7 @@ class WillhabenScraper
                         ProxyTarget::WILLHABEN_IMAGE,
                         $outcome,
                         $latencyMs,
-                        $body !== null ? strlen($body) : null,
+                        $statsBytes ?? ($body !== null ? strlen($body) : null),
                         $now,
                     );
                     $this->stateUpdater->apply($state, $outcome, $now, (float) $latencyMs);
@@ -382,11 +493,100 @@ class WillhabenScraper
     }
 
     /**
-     * Phase 5 hook: premium (tier 2) image routing is not implemented yet.
+     * One last-tier premium attempt for an image after direct and free proxies
+     * fail. Content-Length is checked in on_headers before the body downloads;
+     * ProxyState is never updated for premium rows.
      */
     protected function tryPremiumImageProxy(string $remoteUrl, string $localPath): bool
     {
-        return false;
+        if (!$this->premiumSelector->isEnabled()) {
+            return false;
+        }
+
+        $proxy = $this->premiumSelector->select();
+        if ($proxy === null) {
+            return false;
+        }
+
+        $now = $this->clock->now();
+        if (!$this->premiumBudget->canSpend(ProxyTarget::WILLHABEN_IMAGE)) {
+            return false;
+        }
+
+        $hostPort = (string) $proxy->getHostPort();
+        try {
+            $proxyOption = $this->premiumSelector->buildProxyOption($proxy);
+        } catch (\RuntimeException) {
+            $this->logger->error('Premium image proxy credentials could not be decrypted for '.$hostPort);
+
+            return false;
+        }
+
+        $remainingShare = $this->premiumBudget->remainingShareBytes(ProxyTarget::WILLHABEN_IMAGE);
+        $started = hrtime(true);
+        $downloaded = false;
+        $status = null;
+        $body = null;
+        $statsBytes = null;
+        $outcome = ProxyOutcome::TARGET_ERROR;
+
+        try {
+            $this->downloadImage(
+                $this->setupClient(['proxy' => $proxyOption]),
+                $remoteUrl,
+                $localPath,
+                [
+                    'on_stats' => function (TransferStats $stats) use (&$statsBytes): void {
+                        $statsBytes = $this->bytesTransferred($stats);
+                    },
+                    'on_headers' => function (ResponseInterface $response) use ($remainingShare): void {
+                        $header = trim($response->getHeaderLine('Content-Length'));
+                        if ($header !== '' && ctype_digit($header) && (int) $header > $remainingShare) {
+                            throw new PremiumImageTooLargeException((int) $header, $remainingShare);
+                        }
+                    },
+                ],
+            );
+            $downloaded = true;
+            $outcome = ProxyOutcome::SUCCESS;
+            $this->logger->info('Downloaded image via premium proxy '.$hostPort);
+        } catch (\RuntimeException $exception) {
+            $response = $exception instanceof ResponseException ? $exception->getResponse() : null;
+            if ($response !== null) {
+                $status = $response->getStatusCode();
+                $body = (string) $response->getBody();
+            }
+
+            $previous = $exception->getPrevious();
+            if ($previous instanceof PremiumImageTooLargeException) {
+                $this->logger->warning(sprintf(
+                    'Skipping premium image download via %s: Content-Length %d exceeds remaining image share %d.',
+                    $hostPort,
+                    $previous->contentLength,
+                    $previous->remainingBytes,
+                ));
+            } else {
+                $outcome = $this->classifyDownloadFailure($exception, $status, $body);
+                $this->logger->error(
+                    'Premium proxy '.$hostPort.' image download failed: '.$this->sanitizePremiumError($exception, $proxyOption),
+                );
+            }
+        }
+
+        $latencyMs = $this->elapsedMs($started);
+        $bytes = $statsBytes ?? ($body !== null ? strlen($body) : null);
+        $this->recordProxyAttempt(
+            $hostPort,
+            ProxyTarget::WILLHABEN_IMAGE,
+            $outcome,
+            $latencyMs,
+            $bytes,
+            $now,
+        );
+        $this->premiumBudget->recordUsage(ProxyTarget::WILLHABEN_IMAGE, (int) ($bytes ?? 0), $hostPort, $now);
+        $this->entityManager->flush();
+
+        return $downloaded;
     }
 
     protected function pause(int $seconds): void
@@ -394,10 +594,14 @@ class WillhabenScraper
         sleep($seconds);
     }
 
-    private function downloadImage(Client $client, string $remoteUrl, string $localPath): void
+    /**
+     * @param array<string, mixed> $requestOptions
+     */
+    private function downloadImage(Client $client, string $remoteUrl, string $localPath, array $requestOptions = []): void
     {
         $response = $client->get($remoteUrl, [
             'headers' => ['Accept-Encoding' => 'gzip'],
+            ...$requestOptions,
         ]);
 
         $contentType = strtolower($response->getHeaderLine('Content-Type'));
@@ -501,6 +705,53 @@ class WillhabenScraper
             ->setBytes($bytes)
             ->setCreatedAt($now);
         $this->proxyAttempts->save($attempt);
+    }
+
+    private function bytesTransferred(TransferStats $stats): int
+    {
+        $handlerStats = $stats->getHandlerStats();
+
+        if (array_key_exists('size_download', $handlerStats)) {
+            $download = (int) $handlerStats['size_download'];
+        } else {
+            $response = $stats->getResponse();
+            $download = $response !== null ? (int) ($response->getBody()->getSize() ?? 0) : 0;
+        }
+
+        if (array_key_exists('size_upload', $handlerStats)) {
+            $upload = (int) $handlerStats['size_upload'];
+        } else {
+            $upload = (int) ($stats->getRequest()->getBody()->getSize() ?? 0);
+        }
+
+        return max(0, $download + $upload);
+    }
+
+    /**
+     * Strips decrypted proxy URLs/credentials before the error reaches logs or
+     * debug files, while keeping the exception class/cURL text needed by the classifier.
+     */
+    private function sanitizePremiumError(\Throwable $exception, string $proxyOption): string
+    {
+        $message = $exception::class.': '.$exception->getMessage();
+        $message = str_replace($proxyOption, '[premium-proxy]', $message);
+
+        $parts = parse_url($proxyOption);
+        if (is_array($parts)) {
+            $user = isset($parts['user']) ? rawurldecode((string) $parts['user']) : '';
+            $pass = isset($parts['pass']) ? rawurldecode((string) $parts['pass']) : '';
+            if ($user !== '' && $pass !== '') {
+                $message = str_replace($user.':'.$pass, '[redacted]', $message);
+            }
+            if ($user !== '') {
+                $message = str_replace($user.'@', '[redacted]@', $message);
+            }
+            if (strlen($pass) >= 3) {
+                $message = str_replace($pass, '[redacted]', $message);
+            }
+        }
+
+        return preg_replace('#//[^/@\s]+@#', '//[redacted]@', $message) ?? $message;
     }
 
     private function proxyOption(string $proxyHost): string
