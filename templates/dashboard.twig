@@ -9,7 +9,6 @@
 		<input type="hidden" name="type" value="{{ typeValue }}">
 		<button type="submit" class="btn btn-primary">Fetch all listings now!</button>
 	</form>
-	<a href="{{ path('proxies_dashboard') }}" class="btn btn-outline-secondary">Proxies</a>
 
 	<div class="float-end">
 			{{ form_start(form) }}
@@ -35,6 +34,9 @@
         </li>
         <li class="nav-item">
             <a class="nav-link" href="{{ path('starred') }}"><i class="fas fa-star"></i></a>
+        </li>
+        <li class="nav-item">
+            <a class="nav-link" href="{{ path('proxies_dashboard') }}">Proxies</a>
         </li>
     </ul>
 
