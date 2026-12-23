@@ -74,7 +74,7 @@ final class PremiumProxySelector
             throw new \RuntimeException('Premium proxy has an empty URL.');
         }
 
-        if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
+        if (preg_match('~^(https?|socks5h?)://~i', $url) === 1) {
             return $url;
         }
 

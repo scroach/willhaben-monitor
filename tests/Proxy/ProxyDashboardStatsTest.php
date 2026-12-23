@@ -204,8 +204,18 @@ final class ProxyDashboardStatsTest extends TestCase
         $this->assertSame('premium.example.com:8080', $viewModel['premiumProxies'][0]['hostPort']);
         $this->assertSame('primary', $viewModel['premiumProxies'][0]['label']);
         $this->assertFalse($viewModel['premium']['killSwitchEnabled']);
+        $this->assertFalse($viewModel['premiumKeyConfigured']);
         $this->assertSame(10, $viewModel['direct']['remainingMinutes']);
         $this->assertSame(3, $viewModel['cooldowns'][0]['remainingMinutes']);
         $this->assertSame(4, $viewModel['lastRefresh']['fetchedCount']);
+    }
+
+    public function testPremiumKeyConfiguredCheckDoesNotExposeKey(): void
+    {
+        $this->assertFalse(ProxyDashboardStats::isPremiumKeyConfigured(null));
+        $this->assertFalse(ProxyDashboardStats::isPremiumKeyConfigured(''));
+        $this->assertFalse(ProxyDashboardStats::isPremiumKeyConfigured('not base64'));
+        $this->assertFalse(ProxyDashboardStats::isPremiumKeyConfigured(base64_encode('too-short')));
+        $this->assertTrue(ProxyDashboardStats::isPremiumKeyConfigured(base64_encode(str_repeat("\x01", SODIUM_CRYPTO_SECRETBOX_KEYBYTES))));
     }
 }

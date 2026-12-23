@@ -13,6 +13,7 @@ use App\Repository\PremiumProxyRepository;
 use App\Repository\ProxyAttemptRepository;
 use App\Repository\ProxyRefreshRunRepository;
 use App\Repository\ProxyStateRepository;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
 
 /**
  * Read model for the /proxies dashboard.
@@ -33,6 +34,8 @@ final class ProxyDashboardStats
         private readonly ProxyRefreshRunRepository $refreshRuns,
         private readonly PremiumProxySelector $premiumSelector,
         private readonly Clock $clock,
+        #[Autowire('%env(default::PREMIUM_PROXY_KEY)%')]
+        private readonly ?string $premiumProxyKey = null,
     ) {
     }
 
@@ -81,7 +84,19 @@ final class ProxyDashboardStats
             ), $now),
             'premium' => $premium,
             'premiumProxies' => self::buildPremiumProxyRows($premiumRows),
+            'premiumKeyConfigured' => self::isPremiumKeyConfigured($this->premiumProxyKey),
         ];
+    }
+
+    public static function isPremiumKeyConfigured(?string $encodedKey): bool
+    {
+        if ($encodedKey === null || trim($encodedKey) === '') {
+            return false;
+        }
+
+        $decoded = base64_decode($encodedKey, true);
+
+        return $decoded !== false && strlen($decoded) === SODIUM_CRYPTO_SECRETBOX_KEYBYTES;
     }
 
     /**

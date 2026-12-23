@@ -60,6 +60,29 @@ final class PremiumProxySelectorTest extends TestCase
         $this->assertSame('http://other.example.com:8080', $selector->buildProxyOption($second));
     }
 
+    public function testBuildProxyOptionPreservesSocks5SchemeAndDefaultsSchemeLessUrls(): void
+    {
+        $box = new SecretBox(self::KEY);
+        $selector = new PremiumProxySelector(
+            $this->createStub(PremiumProxyRepository::class),
+            $box,
+            new FixedRandomSource([0.0]),
+            true,
+        );
+
+        $socks = (new PremiumProxy())
+            ->setHostPort('socks.example.com:1080')
+            ->setEncryptedUrl($box->encrypt('socks5://user:pass@socks.example.com:1080'))
+            ->setEnabled(true);
+        $schemeLess = (new PremiumProxy())
+            ->setHostPort('plain.example.com:8080')
+            ->setEncryptedUrl($box->encrypt('user:pass@plain.example.com:8080'))
+            ->setEnabled(true);
+
+        $this->assertSame('socks5://user:pass@socks.example.com:1080', $selector->buildProxyOption($socks));
+        $this->assertSame('http://user:pass@plain.example.com:8080', $selector->buildProxyOption($schemeLess));
+    }
+
     public function testDecryptFailureMessageDoesNotLeakCiphertextOrPlaintext(): void
     {
         $box = new SecretBox(self::KEY);

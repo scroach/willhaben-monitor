@@ -25,7 +25,7 @@ class PremiumAddProxyCommand extends Command
     protected function configure(): void
     {
         $this
-            ->addArgument('url', InputArgument::REQUIRED, 'Full proxy URL including scheme; credentials are encrypted at rest')
+            ->addArgument('url', InputArgument::REQUIRED, 'Proxy URL as [scheme://]user:password@host:port (scheme defaults to http://); credentials are encrypted at rest')
             ->addOption('host-port', null, InputOption::VALUE_REQUIRED, 'Normalized host:port key (defaults to host:port parsed from the URL)')
             ->addOption('label', null, InputOption::VALUE_REQUIRED, 'Optional label')
             ->addOption('disabled', null, InputOption::VALUE_NONE, 'Store the proxy disabled');

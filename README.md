@@ -63,18 +63,24 @@ Premium routing is **disabled by default**. Enable it globally with `PREMIUM_PRO
 - **Byte accounting**: each premium attempt (success or failure) records `proxy_attempt` with `proxyHost` = the premium `host:port` and a `premium_usage` row with the bytes reported by Guzzle transfer stats (`on_stats` handler `size_download` + request body bytes). Free attempts also record transfer-stat bytes on `proxy_attempt.bytes`.
 - **Credentials**: premium proxies live in `premium_proxy` with the full URL encrypted by `SecretBox`; decryption happens only while building the Guzzle `proxy` option for one request. Logs/errors carry only `host:port` and sanitized messages.
 
-Add/manage premium rows with the CLI until the Phase 6 dashboard form exists:
+Add/manage premium rows from the **Proxies** page (**Premium** tab, "Add premium proxy" form) or with the CLI:
 
 ```bash
 # Add/update one premium proxy (URL is encrypted at rest; note the URL argument may
-# appear in shell history/process listings, so prefer DB/secrets tooling in production)
+# appear in shell history/process listings, so prefer the dashboard/DB/secrets tooling in production)
 bin/console app:proxies:premium:add 'http://user:pass@premium.example.com:8080' [--label=...] [--disabled]
 
 # Read-only budget/proxy report (no network)
 bin/console app:proxies:premium:status
 ```
 
-The `add` command derives `host_port` from the URL unless `--host-port host:port` is given and upserts by `host_port`. Premium selection is random among enabled rows; session stickiness across search pages is a follow-up.
+The proxy URL format is `[scheme://]user:password@host:port`:
+- Accepted schemes are `http`, `https`, `socks5` and `socks5h`. The scheme is optional and defaults to `http://` (stored normalized, e.g. `user:pass@host:8080` becomes `http://user:pass@host:8080`).
+- Usernames must not contain `:`, `@`, `/` or whitespace. Passwords must not contain `@`, `/` or whitespace; `:` is allowed after the first colon (the first colon separates username from password).
+- The URL is encrypted at rest with `PREMIUM_PROXY_KEY` and never shown again after saving. The label is optional (max 100 characters).
+- Saving requires `PREMIUM_PROXY_KEY` (base64-encoded 32 bytes). The app boots without it, but saving fails with a clear message and the dashboard shows a warning until it is configured. Examples: `user:password@gateway.example.com:7777`, `http://user:password@gateway.example.com:7777`, `socks5://user:password@host:1080`.
+
+The `add` command and dashboard form derive `host_port` from the URL unless `--host-port host:port` is given and upsert by `host_port`. Premium selection is random among enabled rows; session stickiness across search pages is a follow-up.
 
 ## Data model
 

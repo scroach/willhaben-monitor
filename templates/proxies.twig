@@ -297,18 +297,38 @@
             {% endif %}
 
             <h2>Add premium proxy</h2>
+            {% if not premiumKeyConfigured|default(false) %}
+                <div class="alert alert-warning" role="alert">
+                    <strong>PREMIUM_PROXY_KEY is not configured.</strong>
+                    Saving a premium proxy requires a base64-encoded 32-byte encryption key in the environment. Set it before adding proxies.
+                </div>
+            {% endif %}
             <form method="post" action="{{ path('proxies_premium_add') }}"
                   onsubmit="return confirm('Add this premium proxy? The proxy URL will be encrypted at rest.');">
                 <input type="hidden" name="_token" value="{{ csrf_token('proxies_premium') }}">
                 <div class="row g-3 align-items-end">
                     <div class="col-md-3">
                         <label for="premium-label" class="form-label">Label (optional)</label>
-                        <input type="text" class="form-control" id="premium-label" name="label" maxlength="100">
+                        <input type="text" class="form-control" id="premium-label" name="label" maxlength="100"
+                               value="{{ premiumProxyLabel|default('') }}">
                     </div>
                     <div class="col-md-7">
                         <label for="premium-url" class="form-label">Proxy URL</label>
                         <input type="password" class="form-control" id="premium-url" name="proxy_url" required
-                               autocomplete="off" placeholder="Full proxy URL with credentials">
+                               autocomplete="off" placeholder="user:password@gateway.example.com:7777">
+                        <div class="form-text">
+                            Format: <code>[scheme://]user:password@host:port</code>. The scheme is optional and defaults to <code>http://</code>;
+                            accepted schemes are <code>http</code>, <code>https</code>, <code>socks5</code> and <code>socks5h</code>.
+                            Usernames must not contain <code>:</code>, <code>@</code>, <code>/</code> or whitespace; passwords must not
+                            contain <code>@</code>, <code>/</code> or whitespace (<code>:</code> is allowed after the first colon).
+                            The URL is encrypted at rest and never shown again; the label is optional.
+                        </div>
+                        <div class="form-text">
+                            Examples:
+                            <code>user:password@gateway.example.com:7777</code>,
+                            <code>http://user:password@gateway.example.com:7777</code>,
+                            <code>socks5://user:password@host:1080</code>
+                        </div>
                     </div>
                     <div class="col-md-2">
                         <button type="submit" class="btn btn-primary w-100">Add</button>

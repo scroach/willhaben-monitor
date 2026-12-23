@@ -61,6 +61,7 @@ final class ProxyDashboardControllerTest extends TestCase
         $registrar = $this->registrarWithoutSave($repository);
 
         [$controller, $session] = $this->controller();
+        $logger = new CapturingLogger();
         $submitted = 'http://user:topsecret@bad-host-without-port';
         $controller->addPremium(
             Request::create('/proxies/premium', 'POST', [
@@ -69,14 +70,118 @@ final class ProxyDashboardControllerTest extends TestCase
                 'proxy_url' => $submitted,
             ]),
             $registrar,
+            $logger,
         );
 
         $flashes = $session->getFlashBag()->all();
         $encoded = json_encode($flashes, JSON_THROW_ON_ERROR);
-        $this->assertSame(['danger' => ['Invalid premium proxy URL or label.']], $flashes);
+        $this->assertSame(['danger' => ['Missing host:port after the @.']], $flashes);
         $this->assertStringNotContainsString($submitted, $encoded);
         $this->assertStringNotContainsString('topsecret', $encoded);
-        $this->assertStringNotContainsString('@', $encoded);
+        $this->assertStringNotContainsString('@proxy', $encoded);
+        $this->assertStringNotContainsString($submitted, json_encode($logger->messages(), JSON_THROW_ON_ERROR));
+        $this->assertStringNotContainsString('topsecret', json_encode($logger->messages(), JSON_THROW_ON_ERROR));
+    }
+
+    public function testAddPremiumShowsMissingKeyMessageWithoutCredentials(): void
+    {
+        $repository = $this->createMock(PremiumProxyRepository::class);
+        $repository->expects($this->never())->method('save');
+
+        $secretBox = $this->getMockBuilder(SecretBox::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['encrypt'])
+            ->getMock();
+        $secretBox->expects($this->once())->method('encrypt')->willThrowException(
+            new \RuntimeException('PREMIUM_PROXY_KEY is not set.'),
+        );
+        $registrar = new PremiumProxyRegistrar($repository, $secretBox);
+
+        [$controller, $session] = $this->controller();
+        $logger = new CapturingLogger();
+        $controller->addPremium(
+            Request::create('/proxies/premium', 'POST', [
+                '_token' => 'valid',
+                'label' => 'test',
+                'proxy_url' => 'user:topsecret@premium.example.com:8080',
+            ]),
+            $registrar,
+            $logger,
+        );
+
+        $flashes = $session->getFlashBag()->all();
+        $this->assertSame(
+            ['danger' => ['Could not store the proxy: encryption key PREMIUM_PROXY_KEY is not configured.']],
+            $flashes,
+        );
+        $encoded = json_encode([$flashes, $logger->messages()], JSON_THROW_ON_ERROR);
+        $this->assertStringNotContainsString('topsecret', $encoded);
+        $this->assertStringNotContainsString('user:topsecret', $encoded);
+    }
+
+    public function testAddPremiumRemembersLabelButNotUrlOnValidationError(): void
+    {
+        $repository = $this->createMock(PremiumProxyRepository::class);
+        $repository->expects($this->never())->method('save');
+        $registrar = $this->registrarWithoutSave($repository);
+
+        [$controller] = $this->controller();
+        $session = new Session(new MockArraySessionStorage());
+        $request = Request::create('/proxies/premium', 'POST', [
+            '_token' => 'valid',
+            'label' => 'my label',
+            'proxy_url' => 'user:topsecret@premium.example.com',
+        ]);
+        $request->setSession($session);
+
+        $controller->addPremium($request, $registrar);
+
+        $this->assertSame('my label', $session->get('premium_proxy_label'));
+        $encodedSession = json_encode($session->all(), JSON_THROW_ON_ERROR);
+        $this->assertStringNotContainsString('topsecret', $encodedSession);
+        $this->assertStringNotContainsString('premium.example.com', $encodedSession);
+    }
+
+    public function testAddPremiumLogsStorageErrorClassWithoutUrlOrPassword(): void
+    {
+        $repository = $this->createMock(PremiumProxyRepository::class);
+        $repository->method('findOneBy')->willReturn(null);
+        $repository->expects($this->once())->method('save')->willThrowException(
+            new \RuntimeException('SQLSTATE test http://user:topsecret@premium.example.com:8080'),
+        );
+        $registrar = new PremiumProxyRegistrar(
+            $repository,
+            new SecretBox(base64_encode(random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES))),
+        );
+
+        [$controller, $session] = $this->controller();
+        $logger = new CapturingLogger();
+        $request = Request::create('/proxies/premium', 'POST', [
+            '_token' => 'valid',
+            'label' => 'my label',
+            'proxy_url' => 'http://user:topsecret@premium.example.com:8080',
+        ]);
+        $requestSession = new Session(new MockArraySessionStorage());
+        $request->setSession($requestSession);
+
+        $response = $controller->addPremium($request, $registrar, $logger);
+
+        $this->assertSame('/proxies', $response->headers->get('Location'));
+        $this->assertSame(
+            ['danger' => ['Could not save the premium proxy due to a storage error.']],
+            $session->getFlashBag()->all(),
+        );
+        $this->assertSame('my label', $requestSession->get('premium_proxy_label'));
+
+        $logOutput = json_encode($logger->messages(), JSON_THROW_ON_ERROR);
+        $this->assertStringContainsString(\RuntimeException::class, $logOutput);
+        $this->assertStringNotContainsString('topsecret', $logOutput);
+        $this->assertStringNotContainsString('premium.example.com', $logOutput);
+        $this->assertStringNotContainsString('http://', $logOutput);
+
+        $flashOutput = json_encode($session->getFlashBag()->all(), JSON_THROW_ON_ERROR);
+        $this->assertStringNotContainsString('topsecret', $flashOutput);
+        $this->assertStringNotContainsString('premium.example.com', $flashOutput);
     }
 
     public function testAddPremiumRejectsTooLongLabel(): void

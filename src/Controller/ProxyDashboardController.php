@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Message\RefreshProxiesMessage;
+use App\Proxy\PremiumProxyEncryptionException;
 use App\Proxy\PremiumProxyRegistrar;
 use App\Proxy\ProxyDashboardStats;
 use App\Repository\PremiumProxyRepository;
+use Psr\Log\LoggerInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -18,9 +20,17 @@ use Symfony\Component\Routing\Attribute\Route;
 class ProxyDashboardController extends AbstractController
 {
     #[Route('/proxies', name: 'proxies_dashboard', methods: ['GET'])]
-    public function index(ProxyDashboardStats $stats): Response
+    public function index(ProxyDashboardStats $stats, ?Request $request = null): Response
     {
-        return $this->render('proxies.twig', $stats->build());
+        $label = '';
+        if ($request !== null && $request->hasSession()) {
+            $stored = $request->getSession()->remove('premium_proxy_label');
+            if (is_string($stored)) {
+                $label = $stored;
+            }
+        }
+
+        return $this->render('proxies.twig', $stats->build() + ['premiumProxyLabel' => $label]);
     }
 
     #[Route('/proxies/refresh', name: 'proxies_refresh', methods: ['POST'])]
@@ -39,7 +49,7 @@ class ProxyDashboardController extends AbstractController
     }
 
     #[Route('/proxies/premium', name: 'proxies_premium_add', methods: ['POST'])]
-    public function addPremium(Request $request, PremiumProxyRegistrar $registrar): Response
+    public function addPremium(Request $request, PremiumProxyRegistrar $registrar, ?LoggerInterface $logger = null): Response
     {
         if (!$this->isCsrfTokenValid('proxies_premium', $request->request->getString('_token'))) {
             $this->addFlash('danger', 'Invalid CSRF token.');
@@ -50,20 +60,24 @@ class ProxyDashboardController extends AbstractController
         $label = trim($request->request->getString('label'));
         $url = trim($request->request->getString('proxy_url'));
 
-        if ($label !== '' && mb_strlen($label) > PremiumProxyRegistrar::LABEL_MAX_LENGTH) {
-            $this->addFlash('danger', 'Label must be at most 100 characters.');
-
-            return $this->redirectToRoute('proxies_dashboard');
-        }
-
         try {
             $registrar->add($url, $label !== '' ? $label : null);
-        } catch (\InvalidArgumentException) {
-            $this->addFlash('danger', 'Invalid premium proxy URL or label.');
+        } catch (\InvalidArgumentException $exception) {
+            $this->rememberPremiumLabel($request, $label);
+            $this->addFlash('danger', $exception->getMessage());
 
             return $this->redirectToRoute('proxies_dashboard');
-        } catch (\Throwable) {
-            $this->addFlash('danger', 'Unable to save premium proxy.');
+        } catch (PremiumProxyEncryptionException $exception) {
+            $this->rememberPremiumLabel($request, $label);
+            $this->addFlash('danger', $exception->getMessage());
+
+            return $this->redirectToRoute('proxies_dashboard');
+        } catch (\Throwable $exception) {
+            $this->rememberPremiumLabel($request, $label);
+            $logger?->error('Failed to save premium proxy: {exceptionClass}', [
+                'exceptionClass' => $exception::class,
+            ]);
+            $this->addFlash('danger', 'Could not save the premium proxy due to a storage error.');
 
             return $this->redirectToRoute('proxies_dashboard');
         }
@@ -71,6 +85,15 @@ class ProxyDashboardController extends AbstractController
         $this->addFlash('success', 'Premium proxy saved.');
 
         return $this->redirectToRoute('proxies_dashboard');
+    }
+
+    private function rememberPremiumLabel(Request $request, string $label): void
+    {
+        if ($label === '' || mb_strlen($label) > PremiumProxyRegistrar::LABEL_MAX_LENGTH || !$request->hasSession()) {
+            return;
+        }
+
+        $request->getSession()->set('premium_proxy_label', $label);
     }
 
     #[Route('/proxies/premium/{id}/toggle', name: 'proxies_premium_toggle', methods: ['POST'])]
