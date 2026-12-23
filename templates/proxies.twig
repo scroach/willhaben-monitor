@@ -1,292 +1,320 @@
 {% extends 'base.html.twig' %}
 
+{% block javascripts %}
+    <script>
+        $(function () {
+            $('.js-datatable').DataTable({
+                pageLength: 25,
+                lengthMenu: [10, 25, 50, 100],
+                order: [],
+                language: {search: 'Search:'}
+            });
+        });
+    </script>
+{% endblock %}
+
 {% block content %}
     <h1>Proxies</h1>
 
-    <div class="d-flex flex-wrap gap-2 align-items-center mb-4">
-        <form method="post" action="{{ path('proxies_refresh') }}" class="d-inline"
-              onsubmit="return confirm('Queue a proxy refresh? The worker will fetch, check and verify proxies in the background.');">
-            <input type="hidden" name="_token" value="{{ csrf_token('proxies_refresh') }}">
-            <button type="submit" class="btn btn-primary">Refresh proxies now!</button>
-        </form>
-    </div>
+    <ul class="nav nav-tabs mb-3" role="tablist">
+        <li class="nav-item" role="presentation">
+            <button class="nav-link active" id="free-tab" data-bs-toggle="tab" data-bs-target="#free-pane" type="button" role="tab" aria-controls="free-pane" aria-selected="true">Free</button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="premium-tab" data-bs-toggle="tab" data-bs-target="#premium-pane" type="button" role="tab" aria-controls="premium-pane" aria-selected="false">Premium</button>
+        </li>
+    </ul>
 
-    <h2>Free pool</h2>
-    <div class="row row-cols-2 row-cols-md-4 g-3 mb-3">
-        <div class="col">
-            <div class="card text-center"><div class="card-body">
-                <div class="fs-3">{{ pool.total }}</div>
-                <div class="text-muted">Free candidates</div>
-            </div></div>
-        </div>
-        <div class="col">
-            <div class="card text-center"><div class="card-body">
-                <div class="fs-3 text-success">{{ pool.healthy }}</div>
-                <div class="text-muted">Healthy</div>
-            </div></div>
-        </div>
-        <div class="col">
-            <div class="card text-center"><div class="card-body">
-                <div class="fs-3 text-warning">{{ pool.cooling }}</div>
-                <div class="text-muted">Cooling</div>
-            </div></div>
-        </div>
-        <div class="col">
-            <div class="card text-center"><div class="card-body">
-                <div class="fs-3 text-danger">{{ pool.dead }}</div>
-                <div class="text-muted">Dead</div>
-            </div></div>
-        </div>
-    </div>
+    <div class="tab-content">
+        <div class="tab-pane fade show active" id="free-pane" role="tabpanel" aria-labelledby="free-tab" tabindex="0">
+            <div class="d-flex flex-wrap gap-2 align-items-center mb-4">
+                <form method="post" action="{{ path('proxies_refresh') }}" class="d-inline"
+                      onsubmit="return confirm('Queue a proxy refresh? The worker will fetch, check and verify proxies in the background.');">
+                    <input type="hidden" name="_token" value="{{ csrf_token('proxies_refresh') }}">
+                    <button type="submit" class="btn btn-primary">Refresh proxies now!</button>
+                </form>
+            </div>
 
-    <div class="card mb-4">
-        <div class="card-body">
-            <strong>Direct connection:</strong>
-            {% if direct.exists %}
-                <span class="badge bg-{{ direct.state == 'healthy' ? 'success' : (direct.state == 'cooling' ? 'warning' : 'danger') }}">{{ direct.state }}</span>
-                {% if direct.remainingMinutes is not null %}
-                    <span>cooldown until {{ direct.cooldownUntil|date('d.m.Y H:i:s') }} ({{ direct.remainingMinutes }} min remaining)</span>
-                {% else %}
-                    <span class="text-muted">no active cooldown</span>
-                {% endif %}
-            {% else %}
-                <span class="text-muted">no direct state recorded</span>
-            {% endif %}
-        </div>
-    </div>
+            <h2>Free pool</h2>
+            <div class="row row-cols-2 row-cols-md-4 g-3 mb-3">
+                <div class="col">
+                    <div class="card text-center"><div class="card-body">
+                        <div class="fs-3">{{ pool.total }}</div>
+                        <div class="text-muted">Free candidates</div>
+                    </div></div>
+                </div>
+                <div class="col">
+                    <div class="card text-center"><div class="card-body">
+                        <div class="fs-3 text-success">{{ pool.healthy }}</div>
+                        <div class="text-muted">Healthy</div>
+                    </div></div>
+                </div>
+                <div class="col">
+                    <div class="card text-center"><div class="card-body">
+                        <div class="fs-3 text-warning">{{ pool.cooling }}</div>
+                        <div class="text-muted">Cooling</div>
+                    </div></div>
+                </div>
+                <div class="col">
+                    <div class="card text-center"><div class="card-body">
+                        <div class="fs-3 text-danger">{{ pool.dead }}</div>
+                        <div class="text-muted">Dead</div>
+                    </div></div>
+                </div>
+            </div>
 
-    <h2>Last refresh</h2>
-    {% if lastRefresh is null %}
-        <p class="text-muted">No refresh run recorded yet.</p>
-    {% else %}
-        <div class="card mb-4">
-            <div class="card-body">
-                <div>
-                    <span class="badge bg-{{ lastRefresh.status == 'success' ? 'success' : (lastRefresh.status == 'running' ? 'info' : 'danger') }}">{{ lastRefresh.status }}</span>
-                    started {{ lastRefresh.startedAt|date('d.m.Y H:i:s') }}
-                    {% if lastRefresh.finishedAt is not null %}
-                        / finished {{ lastRefresh.finishedAt|date('d.m.Y H:i:s') }}
+            <div class="card mb-4">
+                <div class="card-body">
+                    <strong>Direct connection:</strong>
+                    {% if direct.exists %}
+                        <span class="badge bg-{{ direct.state == 'healthy' ? 'success' : (direct.state == 'cooling' ? 'warning' : 'danger') }}">{{ direct.state }}</span>
+                        {% if direct.remainingMinutes is not null %}
+                            <span>cooldown until {{ direct.cooldownUntil|date('d.m.Y H:i:s') }} ({{ direct.remainingMinutes }} min remaining)</span>
+                        {% else %}
+                            <span class="text-muted">no active cooldown</span>
+                        {% endif %}
+                    {% else %}
+                        <span class="text-muted">no direct state recorded</span>
                     {% endif %}
                 </div>
-                <div class="mt-2">
-                    Fetched: <strong>{{ lastRefresh.fetchedCount }}</strong> new candidates /
-                    Checked: <strong>{{ lastRefresh.checkedCount }}</strong> /
-                    Verified: <strong>{{ lastRefresh.verifiedCount }}</strong>
-                </div>
-                {% if lastRefresh.error is not null %}
-                    <div class="alert alert-danger mt-2 mb-0">{{ lastRefresh.error }}</div>
-                {% endif %}
             </div>
-        </div>
-    {% endif %}
 
-    <h2>Success rates (last 7 days)</h2>
-    {% if targets is empty %}
-        <p class="text-muted">No target attempts recorded in the last 7 days.</p>
-    {% else %}
-        <table class="table table-sm">
-            <thead>
-            <tr>
-                <th>Target</th>
-                <th>Total</th>
-                <th>Success</th>
-                <th>Rate</th>
-                <th>Avg latency (ms)</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% for row in targets %}
-                <tr>
-                    <td>{{ row.target }}</td>
-                    <td>{{ row.total }}</td>
-                    <td>{{ row.successCount }}</td>
-                    <td>{{ row.rate|number_format(1, '.', '') }} %</td>
-                    <td>{{ row.avgLatencyMs is null ? '–' : row.avgLatencyMs|number_format(0, '.', '') }}</td>
-                </tr>
-            {% endfor %}
-            </tbody>
-        </table>
-    {% endif %}
-
-    <h2>Top proxies by attempts (last 7 days)</h2>
-    {% if proxies is empty %}
-        <p class="text-muted">No proxy attempts recorded in the last 7 days.</p>
-    {% else %}
-        <table class="table table-sm">
-            <thead>
-            <tr>
-                <th>Proxy</th>
-                <th>Attempts</th>
-                <th>Success</th>
-                <th>Rate</th>
-                <th>Avg latency (ms)</th>
-                <th>State</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% for row in proxies %}
-                <tr>
-                    <td>{{ row.hostPort }}</td>
-                    <td>{{ row.total }}</td>
-                    <td>{{ row.successCount }}</td>
-                    <td>{{ row.rate|number_format(1, '.', '') }} %</td>
-                    <td>{{ row.avgLatencyMs is null ? '–' : row.avgLatencyMs|number_format(0, '.', '') }}</td>
-                    <td>
-                        {% if row.state is null %}
-                            <span class="text-muted">unknown</span>
-                        {% else %}
-                            <span class="badge bg-{{ row.state == 'healthy' ? 'success' : (row.state == 'cooling' ? 'warning' : 'danger') }}">{{ row.state }}</span>
+            <h2>Last refresh</h2>
+            {% if lastRefresh is null %}
+                <p class="text-muted">No refresh run recorded yet.</p>
+            {% else %}
+                <div class="card mb-4">
+                    <div class="card-body">
+                        <div>
+                            <span class="badge bg-{{ lastRefresh.status == 'success' ? 'success' : (lastRefresh.status == 'running' ? 'info' : 'danger') }}">{{ lastRefresh.status }}</span>
+                            started {{ lastRefresh.startedAt|date('d.m.Y H:i:s') }}
+                            {% if lastRefresh.finishedAt is not null %}
+                                / finished {{ lastRefresh.finishedAt|date('d.m.Y H:i:s') }}
+                            {% endif %}
+                        </div>
+                        <div class="mt-2">
+                            Fetched: <strong>{{ lastRefresh.fetchedCount }}</strong> new candidates /
+                            Checked: <strong>{{ lastRefresh.checkedCount }}</strong> /
+                            Verified: <strong>{{ lastRefresh.verifiedCount }}</strong>
+                        </div>
+                        {% if lastRefresh.error is not null %}
+                            <div class="alert alert-danger mt-2 mb-0">{{ lastRefresh.error }}</div>
                         {% endif %}
-                    </td>
-                </tr>
-            {% endfor %}
-            </tbody>
-        </table>
-    {% endif %}
-
-    <h2>Cooldowns</h2>
-    {% if cooldowns is empty %}
-        <p class="text-muted">No proxies currently cooling.</p>
-    {% else %}
-        <table class="table table-sm">
-            <thead>
-            <tr>
-                <th>Proxy</th>
-                <th>Cooldown until</th>
-                <th>Remaining (min)</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% for row in cooldowns %}
-                <tr>
-                    <td>{{ row.proxyUrl }}</td>
-                    <td>{{ row.cooldownUntil|date('d.m.Y H:i:s') }}</td>
-                    <td>{{ row.remainingMinutes }}</td>
-                </tr>
-            {% endfor %}
-            </tbody>
-        </table>
-    {% endif %}
-
-    <h2>Premium budget</h2>
-    <div class="card mb-3">
-        <div class="card-body">
-            <div class="mb-2">
-                <span class="badge bg-{{ premium.killSwitchEnabled ? 'success' : 'secondary' }}">
-                    Kill switch: {{ premium.killSwitchEnabled ? 'enabled' : 'disabled' }}
-                </span>
-                <span class="badge bg-info text-dark">{{ premium.enabledProxyCount }} enabled premium proxies</span>
-                <span class="badge bg-{{ premium.status == 'ok' ? 'success' : (premium.status == 'warning' ? 'warning' : 'danger') }}">
-                    Budget status: {{ premium.status }}
-                </span>
-            </div>
-
-            <div class="mb-1">
-                {{ premium.usedGb|number_format(3, '.', '') }} GB / {{ premium.capGb|number_format(3, '.', '') }} GB
-                ({{ premium.usagePercent|number_format(1, '.', '') }} %)
-            </div>
-            <div class="progress position-relative mb-2" style="height: 1.5rem;">
-                <div class="progress-bar bg-{{ premium.status == 'ok' ? 'success' : (premium.status == 'warning' ? 'warning' : 'danger') }}"
-                     role="progressbar"
-                     style="width: {{ premium.usagePercent|number_format(2, '.', '') }}%;"
-                     aria-valuenow="{{ premium.usagePercent|number_format(0, '.', '') }}"
-                     aria-valuemin="0"
-                     aria-valuemax="100"></div>
-                <div class="position-absolute top-0 bottom-0 bg-danger"
-                     style="left: {{ premium.warningPercent|number_format(2, '.', '') }}%; width: 2px;"
-                     title="Warning threshold {{ premium.warningThresholdGb|number_format(3, '.', '') }} GB"></div>
-                <span class="position-absolute top-50 start-50 translate-middle small fw-bold text-dark">
-                    {{ premium.usedGb|number_format(3, '.', '') }} / {{ premium.capGb|number_format(3, '.', '') }} GB
-                </span>
-            </div>
-            <div class="text-muted small mb-3">
-                Warning threshold: {{ premium.warningThresholdGb|number_format(3, '.', '') }} GB
-                ({{ premium.warningPercent|number_format(0, '.', '') }} % of cap)
-            </div>
-
-            <div class="mb-2">
-                <div>
-                    Search share ({{ premium.searchSharePercent|number_format(0, '.', '') }} %):
-                    {{ premium.searchUsedGb|number_format(3, '.', '') }} GB / {{ premium.searchCapGb|number_format(3, '.', '') }} GB
-                    ({{ premium.searchUsagePercent|number_format(1, '.', '') }} %)
+                    </div>
                 </div>
-                <div class="progress" style="height: 0.75rem;">
-                    <div class="progress-bar bg-primary" role="progressbar"
-                         style="width: {{ premium.searchUsagePercent|number_format(2, '.', '') }}%;"></div>
+            {% endif %}
+
+            <h2>Success rates (last 7 days)</h2>
+            {% if targets is empty %}
+                <p class="text-muted">No target attempts recorded in the last 7 days.</p>
+            {% else %}
+                <table class="table table-sm js-datatable">
+                    <thead>
+                    <tr>
+                        <th>Target</th>
+                        <th>Total</th>
+                        <th>Success</th>
+                        <th>Rate</th>
+                        <th>Avg latency (ms)</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for row in targets %}
+                        <tr>
+                            <td>{{ row.target }}</td>
+                            <td>{{ row.total }}</td>
+                            <td>{{ row.successCount }}</td>
+                            <td>{{ row.rate|number_format(1, '.', '') }} %</td>
+                            <td>{{ row.avgLatencyMs is null ? '–' : row.avgLatencyMs|number_format(0, '.', '') }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            {% endif %}
+
+            <h2>Top proxies by attempts (last 7 days)</h2>
+            {% if proxies is empty %}
+                <p class="text-muted">No proxy attempts recorded in the last 7 days.</p>
+            {% else %}
+                <table class="table table-sm js-datatable">
+                    <thead>
+                    <tr>
+                        <th>Proxy</th>
+                        <th>Attempts</th>
+                        <th>Success</th>
+                        <th>Rate</th>
+                        <th>Avg latency (ms)</th>
+                        <th>State</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for row in proxies %}
+                        <tr>
+                            <td>{{ row.hostPort }}</td>
+                            <td>{{ row.total }}</td>
+                            <td>{{ row.successCount }}</td>
+                            <td>{{ row.rate|number_format(1, '.', '') }} %</td>
+                            <td>{{ row.avgLatencyMs is null ? '–' : row.avgLatencyMs|number_format(0, '.', '') }}</td>
+                            <td>
+                                {% if row.state is null %}
+                                    <span class="text-muted">unknown</span>
+                                {% else %}
+                                    <span class="badge bg-{{ row.state == 'healthy' ? 'success' : (row.state == 'cooling' ? 'warning' : 'danger') }}">{{ row.state }}</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            {% endif %}
+
+            <h2>Cooldowns</h2>
+            {% if cooldowns is empty %}
+                <p class="text-muted">No proxies currently cooling.</p>
+            {% else %}
+                <table class="table table-sm js-datatable">
+                    <thead>
+                    <tr>
+                        <th>Proxy</th>
+                        <th>Cooldown until</th>
+                        <th>Remaining (min)</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for row in cooldowns %}
+                        <tr>
+                            <td>{{ row.proxyUrl }}</td>
+                            <td>{{ row.cooldownUntil|date('d.m.Y H:i:s') }}</td>
+                            <td>{{ row.remainingMinutes }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            {% endif %}
+        </div>
+
+        <div class="tab-pane fade" id="premium-pane" role="tabpanel" aria-labelledby="premium-tab" tabindex="0">
+            <h2>Premium budget</h2>
+            <div class="card mb-3">
+                <div class="card-body">
+                    <div class="mb-2">
+                        <span class="badge bg-{{ premium.killSwitchEnabled ? 'success' : 'secondary' }}">
+                            Kill switch: {{ premium.killSwitchEnabled ? 'enabled' : 'disabled' }}
+                        </span>
+                        <span class="badge bg-info text-dark">{{ premium.enabledProxyCount }} enabled premium proxies</span>
+                        <span class="badge bg-{{ premium.status == 'ok' ? 'success' : (premium.status == 'warning' ? 'warning' : 'danger') }}">
+                            Budget status: {{ premium.status }}
+                        </span>
+                    </div>
+
+                    <div class="mb-1">
+                        {{ premium.usedGb|number_format(3, '.', '') }} GB / {{ premium.capGb|number_format(3, '.', '') }} GB
+                        ({{ premium.usagePercent|number_format(1, '.', '') }} %)
+                    </div>
+                    <div class="progress position-relative mb-2" style="height: 1.5rem;">
+                        <div class="progress-bar bg-{{ premium.status == 'ok' ? 'success' : (premium.status == 'warning' ? 'warning' : 'danger') }}"
+                             role="progressbar"
+                             style="width: {{ premium.usagePercent|number_format(2, '.', '') }}%;"
+                             aria-valuenow="{{ premium.usagePercent|number_format(0, '.', '') }}"
+                             aria-valuemin="0"
+                             aria-valuemax="100"></div>
+                        <div class="position-absolute top-0 bottom-0 bg-danger"
+                             style="left: {{ premium.warningPercent|number_format(2, '.', '') }}%; width: 2px;"
+                             title="Warning threshold {{ premium.warningThresholdGb|number_format(3, '.', '') }} GB"></div>
+                        <span class="position-absolute top-50 start-50 translate-middle small fw-bold text-dark">
+                            {{ premium.usedGb|number_format(3, '.', '') }} / {{ premium.capGb|number_format(3, '.', '') }} GB
+                        </span>
+                    </div>
+                    <div class="text-muted small mb-3">
+                        Warning threshold: {{ premium.warningThresholdGb|number_format(3, '.', '') }} GB
+                        ({{ premium.warningPercent|number_format(0, '.', '') }} % of cap)
+                    </div>
+
+                    <div class="mb-2">
+                        <div>
+                            Search share ({{ premium.searchSharePercent|number_format(0, '.', '') }} %):
+                            {{ premium.searchUsedGb|number_format(3, '.', '') }} GB / {{ premium.searchCapGb|number_format(3, '.', '') }} GB
+                            ({{ premium.searchUsagePercent|number_format(1, '.', '') }} %)
+                        </div>
+                        <div class="progress" style="height: 0.75rem;">
+                            <div class="progress-bar bg-primary" role="progressbar"
+                                 style="width: {{ premium.searchUsagePercent|number_format(2, '.', '') }}%;"></div>
+                        </div>
+                    </div>
+                    <div>
+                        <div>
+                            Image share ({{ premium.imageSharePercent|number_format(0, '.', '') }} %):
+                            {{ premium.imageUsedGb|number_format(3, '.', '') }} GB / {{ premium.imageCapGb|number_format(3, '.', '') }} GB
+                            ({{ premium.imageUsagePercent|number_format(1, '.', '') }} %)
+                        </div>
+                        <div class="progress" style="height: 0.75rem;">
+                            <div class="progress-bar bg-info" role="progressbar"
+                                 style="width: {{ premium.imageUsagePercent|number_format(2, '.', '') }}%;"></div>
+                        </div>
+                    </div>
                 </div>
             </div>
-            <div>
-                <div>
-                    Image share ({{ premium.imageSharePercent|number_format(0, '.', '') }} %):
-                    {{ premium.imageUsedGb|number_format(3, '.', '') }} GB / {{ premium.imageCapGb|number_format(3, '.', '') }} GB
-                    ({{ premium.imageUsagePercent|number_format(1, '.', '') }} %)
+
+            <h2>Premium proxies</h2>
+            {% if premiumProxies is empty %}
+                <p class="text-muted">No premium proxies configured.</p>
+            {% else %}
+                <table class="table table-sm js-datatable">
+                    <thead>
+                    <tr>
+                        <th>Label</th>
+                        <th>Host:port</th>
+                        <th>Enabled</th>
+                        <th>Created</th>
+                        <th>Actions</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for proxy in premiumProxies %}
+                        <tr>
+                            <td>{{ proxy.label ?? '–' }}</td>
+                            <td>{{ proxy.hostPort }}</td>
+                            <td>
+                                <span class="badge bg-{{ proxy.enabled ? 'success' : 'secondary' }}">{{ proxy.enabled ? 'enabled' : 'disabled' }}</span>
+                            </td>
+                            <td>{{ proxy.createdAt|date('d.m.Y H:i:s') }}</td>
+                            <td class="d-flex gap-2">
+                                <form method="post" action="{{ path('proxies_premium_toggle', {id: proxy.id}) }}"
+                                      onsubmit="return confirm('Toggle this premium proxy?');">
+                                    <input type="hidden" name="_token" value="{{ csrf_token('proxies_toggle') }}">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary">{{ proxy.enabled ? 'Disable' : 'Enable' }}</button>
+                                </form>
+                                <form method="post" action="{{ path('proxies_premium_delete', {id: proxy.id}) }}"
+                                      onsubmit="return confirm('Delete this premium proxy?');">
+                                    <input type="hidden" name="_token" value="{{ csrf_token('proxies_delete') }}">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+                                </form>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            {% endif %}
+
+            <h2>Add premium proxy</h2>
+            <form method="post" action="{{ path('proxies_premium_add') }}"
+                  onsubmit="return confirm('Add this premium proxy? The proxy URL will be encrypted at rest.');">
+                <input type="hidden" name="_token" value="{{ csrf_token('proxies_premium') }}">
+                <div class="row g-3 align-items-end">
+                    <div class="col-md-3">
+                        <label for="premium-label" class="form-label">Label (optional)</label>
+                        <input type="text" class="form-control" id="premium-label" name="label" maxlength="100">
+                    </div>
+                    <div class="col-md-7">
+                        <label for="premium-url" class="form-label">Proxy URL</label>
+                        <input type="password" class="form-control" id="premium-url" name="proxy_url" required
+                               autocomplete="off" placeholder="Full proxy URL with credentials">
+                    </div>
+                    <div class="col-md-2">
+                        <button type="submit" class="btn btn-primary w-100">Add</button>
+                    </div>
                 </div>
-                <div class="progress" style="height: 0.75rem;">
-                    <div class="progress-bar bg-info" role="progressbar"
-                         style="width: {{ premium.imageUsagePercent|number_format(2, '.', '') }}%;"></div>
-                </div>
-            </div>
+            </form>
         </div>
     </div>
-
-    <h2>Premium proxies</h2>
-    {% if premiumProxies is empty %}
-        <p class="text-muted">No premium proxies configured.</p>
-    {% else %}
-        <table class="table table-sm">
-            <thead>
-            <tr>
-                <th>Label</th>
-                <th>Host:port</th>
-                <th>Enabled</th>
-                <th>Created</th>
-                <th>Actions</th>
-            </tr>
-            </thead>
-            <tbody>
-            {% for proxy in premiumProxies %}
-                <tr>
-                    <td>{{ proxy.label ?? '–' }}</td>
-                    <td>{{ proxy.hostPort }}</td>
-                    <td>
-                        <span class="badge bg-{{ proxy.enabled ? 'success' : 'secondary' }}">{{ proxy.enabled ? 'enabled' : 'disabled' }}</span>
-                    </td>
-                    <td>{{ proxy.createdAt|date('d.m.Y H:i:s') }}</td>
-                    <td class="d-flex gap-2">
-                        <form method="post" action="{{ path('proxies_premium_toggle', {id: proxy.id}) }}"
-                              onsubmit="return confirm('Toggle this premium proxy?');">
-                            <input type="hidden" name="_token" value="{{ csrf_token('proxies_toggle') }}">
-                            <button type="submit" class="btn btn-sm btn-outline-primary">{{ proxy.enabled ? 'Disable' : 'Enable' }}</button>
-                        </form>
-                        <form method="post" action="{{ path('proxies_premium_delete', {id: proxy.id}) }}"
-                              onsubmit="return confirm('Delete this premium proxy?');">
-                            <input type="hidden" name="_token" value="{{ csrf_token('proxies_delete') }}">
-                            <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
-                        </form>
-                    </td>
-                </tr>
-            {% endfor %}
-            </tbody>
-        </table>
-    {% endif %}
-
-    <h2>Add premium proxy</h2>
-    <form method="post" action="{{ path('proxies_premium_add') }}"
-          onsubmit="return confirm('Add this premium proxy? The proxy URL will be encrypted at rest.');">
-        <input type="hidden" name="_token" value="{{ csrf_token('proxies_premium') }}">
-        <div class="row g-3 align-items-end">
-            <div class="col-md-3">
-                <label for="premium-label" class="form-label">Label (optional)</label>
-                <input type="text" class="form-control" id="premium-label" name="label" maxlength="100">
-            </div>
-            <div class="col-md-7">
-                <label for="premium-url" class="form-label">Proxy URL</label>
-                <input type="password" class="form-control" id="premium-url" name="proxy_url" required
-                       autocomplete="off" placeholder="Full proxy URL with credentials">
-            </div>
-            <div class="col-md-2">
-                <button type="submit" class="btn btn-primary w-100">Add</button>
-            </div>
-        </div>
-    </form>
 {% endblock %}
