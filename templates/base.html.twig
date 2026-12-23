@@ -35,6 +35,20 @@
     <body>
     <div class="container">
 
+        <ul class="nav nav-tabs mb-3">
+            <li class="nav-item">
+                <a class="nav-link" href="{{ path('dashboard_house') }}">Häuser</a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" href="{{ path('dashboard_land') }}">Grundstücke</a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" href="{{ path('starred') }}"><i class="fas fa-star"></i></a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" href="{{ path('proxies_dashboard') }}">Proxies</a>
+            </li>
+        </ul>
 
         {# read and display all flash messages #}
         {% for label, messages in app.flashes %}

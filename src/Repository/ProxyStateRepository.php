@@ -74,6 +74,71 @@ class ProxyStateRepository extends ServiceEntityRepository
             ->getResult();
     }
 
+    /**
+     * @return array<string, int> free pool counts keyed by ProxyHealth value, excluding the synthetic direct row
+     */
+    public function countFreeByState(): array
+    {
+        $rows = $this->createQueryBuilder('p')
+            ->select('p.state AS state', 'COUNT(p.id) AS total')
+            ->andWhere('p.tier = :tier')
+            ->andWhere('p.proxyUrl != :direct')
+            ->setParameter('tier', ProxyTier::FREE)
+            ->setParameter('direct', ProxyState::DIRECT_KEY)
+            ->groupBy('p.state')
+            ->getQuery()
+            ->getArrayResult();
+
+        $counts = [];
+        foreach ($rows as $row) {
+            $state = $row['state'] ?? null;
+            $key = $state instanceof ProxyHealth ? $state->value : (string) $state;
+            if ($key === '') {
+                continue;
+            }
+            $counts[$key] = (int) ($row['total'] ?? 0);
+        }
+
+        return $counts;
+    }
+
+    /**
+     * Free proxies currently in cooldown with time remaining.
+     *
+     * @return ProxyState[]
+     */
+    public function findCoolingFree(\DateTimeImmutable $now): array
+    {
+        return $this->createQueryBuilder('p')
+            ->andWhere('p.state = :state')
+            ->andWhere('p.tier = :tier')
+            ->andWhere('p.proxyUrl != :direct')
+            ->andWhere('p.cooldownUntil > :now')
+            ->setParameter('state', ProxyHealth::COOLING)
+            ->setParameter('tier', ProxyTier::FREE)
+            ->setParameter('direct', ProxyState::DIRECT_KEY)
+            ->setParameter('now', $now)
+            ->orderBy('p.cooldownUntil', 'ASC')
+            ->getQuery()
+            ->getResult();
+    }
+
+    /**
+     * @return array<string, ProxyState> keyed by proxyUrl
+     */
+    public function findIndexedByProxyUrl(): array
+    {
+        $indexed = [];
+        foreach ($this->findAll() as $state) {
+            $url = $state->getProxyUrl();
+            if ($url !== null) {
+                $indexed[$url] = $state;
+            }
+        }
+
+        return $indexed;
+    }
+
     public function findDirectState(): ?ProxyState
     {
         return $this->findOneBy(['proxyUrl' => ProxyState::DIRECT_KEY]);
