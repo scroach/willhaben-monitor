@@ -39,7 +39,7 @@ final class Version20240702223900 extends AbstractMigration
                 `id` INT(10) NOT NULL AUTO_INCREMENT,
                 `listing_id` INT(10) NULL DEFAULT NULL,
                 `data` JSON NULL DEFAULT NULL,
-                `created_at` TIMESTAMP NULL DEFAULT 'CURRENT_TIMESTAMP',
+                `created_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (`id`) USING BTREE,
                 INDEX `listing_id` (`listing_id`) USING BTREE,
                 CONSTRAINT `listing_id` FOREIGN KEY (`listing_id`) REFERENCES `listings` (`id`) ON UPDATE CASCADE ON DELETE CASCADE
