@@ -35,15 +35,19 @@
     <body>
     <div class="container">
 
+        {% set currentRoute = app.request ? app.request.attributes.get('_route') : null %}
         <ul class="nav nav-tabs mb-3">
             <li class="nav-item">
-                <a class="nav-link" href="{{ path('dashboard_house') }}">Häuser</a>
+                <a class="nav-link {{ currentRoute == 'dashboard_house' ? 'active' }}" href="{{ path('dashboard_house') }}">Häuser</a>
             </li>
             <li class="nav-item">
-                <a class="nav-link" href="{{ path('dashboard_land') }}">Grundstücke</a>
+                <a class="nav-link {{ currentRoute == 'dashboard_land' ? 'active' }}" href="{{ path('dashboard_land') }}">Grundstücke</a>
             </li>
             <li class="nav-item">
-                <a class="nav-link" href="{{ path('starred') }}"><i class="fas fa-star"></i></a>
+                <a class="nav-link {{ currentRoute == 'starred' ? 'active' }}" href="{{ path('starred') }}"><i class="fas fa-star"></i></a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link {{ currentRoute == 'proxies_dashboard' ? 'active' }}" href="{{ path('proxies_dashboard') }}">Proxies</a>
             </li>
         </ul>
 

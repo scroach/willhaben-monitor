@@ -84,6 +84,7 @@ final class ProxyDashboardTemplateTest extends TestCase
         $twig->addFunction(new TwigFunction('csrf_token', static fn (string $id): string => 'csrf-'.$id));
         $twig->addGlobal('app', new class {
             public array $flashes = [];
+            public ?object $request = null;
         });
 
         $html = $twig->render('proxies.twig', $viewModel);
